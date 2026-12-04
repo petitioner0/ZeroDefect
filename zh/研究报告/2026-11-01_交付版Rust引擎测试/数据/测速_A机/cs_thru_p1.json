@@ -1,8 +1,0 @@
-{
- "engine": "cs",
- "procs": 1,
- "seconds": 30.2,
- "steps_per_s": 90.3,
- "combats_per_s": 2.59,
- "steps_per_combat": 34.9
-}
