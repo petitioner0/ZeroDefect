@@ -78,6 +78,10 @@ class PathContext:
     node_type_ids: tuple[int, ...] = ()
     valid_mask: tuple[bool, ...] = ()
 
+    @property
+    def nodes(self) -> tuple[int, ...]:
+        return tuple(node for node, valid in zip(self.node_type_ids, self.valid_mask, strict=True) if valid)
+
 
 EMPTY_PATH = PathContext()
 
@@ -222,12 +226,16 @@ class _Episode:
 
 
 def collate_path_contexts(paths: Sequence[PathContext], width: int, device: torch.device) -> StrategicPath:
+    nodes = [path.nodes for path in paths]
+    longest = max(map(len, nodes), default=0)
+    if longest > width:
+        raise ValueError(f"完整路径超出战略路径上限 {width}")
+    width = longest
     ids = np.zeros((len(paths), width), dtype=np.int64)
     mask = np.zeros((len(paths), width), dtype=bool)
-    for row, path in enumerate(paths):
-        length = len(path.node_type_ids)
-        ids[row, :length] = path.node_type_ids
-        mask[row, :length] = path.valid_mask
+    for row, types in enumerate(nodes):
+        ids[row, :len(types)] = types
+        mask[row, :len(types)] = True
     return StrategicPath(torch.as_tensor(ids, device=device), torch.as_tensor(mask, device=device))
 
 
@@ -274,11 +282,9 @@ class RoutedRolloutCollector:
                 batch = collate_map_steps([obs], [decision], cfg.lookahead_depth, device=device)
                 _, value = model.score(batch, parameter_version=policies.versions[role])
             else:
-                path = None
-                if model.config.strategic_path_conditioning:
-                    context = episode.path.context if episode.path else EMPTY_PATH
-                    path = collate_path_contexts([context], model.config.strategic_path_length, device)
-                _, value = model.score(collate_entity_observations([obs], device=device), path)
+                context = episode.path.context if episode.path else EMPTY_PATH
+                paths = [context.nodes] if model.config.strategic_path_conditioning else None
+                _, value = model.score(collate_entity_observations([obs], paths=paths, device=device))
         return value.item()
 
     @torch.inference_mode()
@@ -395,14 +401,12 @@ class RoutedRolloutCollector:
                         profile.sampling_seconds += perf_counter() - began
                         continue
 
-                    batch = collate_entity_observations(observations, device=device)
-                    path = None
-                    if model.config.strategic_path_conditioning:
-                        path = collate_path_contexts(contexts, model.config.strategic_path_length, device)
+                    paths = [context.nodes for context in contexts] if model.config.strategic_path_conditioning else None
+                    batch = collate_entity_observations(observations, paths=paths, device=device)
                     profile.collate_seconds += perf_counter() - began
                     began = perf_counter()
                     with network_precision(device, self.options.bf16):
-                        logits, values = model.score(batch, path)
+                        logits, values = model.score(batch)
                     log_probs = logits.float().log_softmax(-1).cpu()
                     values = values.float().tolist()
                     profile.forward_seconds += perf_counter() - began

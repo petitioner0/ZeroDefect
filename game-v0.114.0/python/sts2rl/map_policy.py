@@ -9,9 +9,16 @@ from torch import Tensor, nn
 
 from sts2env import EntityVocabulary, Obs
 
-from .entity_models import EntityEncoderConfig, GameStateBatch, GameStateEntityEncoder, StrategicPath, collate_game_states
 from .map_gnn import MapTopology, ReverseDAGGNN, RolloutTopologyCache, TopologyEmbeddings
 from .map_planning import MapDecision, PlannedPath, PlanningGraph
+from .policy_observation import MapPolicyObservation
+from .policy_tokens import EntityEncoderConfig, StateTokens, StrategicPath, TokenEncoder, pack_states
+
+
+MAP_FIELDS = dict(
+    state=7, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
+    relic=3, counter=1, relic_hp=2, potion=0, node=4, quest=0,
+)
 
 
 @dataclass(frozen=True)
@@ -52,7 +59,7 @@ class MapStepBatch:
 
 @dataclass(frozen=True)
 class MapPolicyBatch:
-    state: GameStateBatch
+    state: StateTokens
     state_rows: Tensor
     steps: MapStepBatch
 
@@ -76,7 +83,14 @@ def _path_tensor(paths: Sequence[tuple[int, ...]], device: torch.device | str | 
     width = max(map(len, paths), default=0)
     ids = torch.tensor([(*path, *(0,) * (width - len(path))) for path in paths], device=device, dtype=torch.long)
     ids = ids.reshape(len(paths), width)
-    return StrategicPath(ids, ids != 0)
+    lengths = torch.tensor([len(path) for path in paths], device=device, dtype=torch.long)
+    return StrategicPath(ids, torch.arange(width, device=device)[None, :] < lengths[:, None])
+
+
+def collate_map_observations(observations: Sequence[MapPolicyObservation], *,
+                             device: torch.device | str | None = None) -> StateTokens:
+    rows = [(obs.state, *obs.inventory, *obs.nodes) for obs in observations]
+    return pack_states(rows, MAP_FIELDS, device)[0]
 
 
 def _collate_map_steps(decisions: Sequence[MapDecision], depth: int,
@@ -105,17 +119,26 @@ def collate_map_steps(observations: Sequence[Obs], decisions: Sequence[MapDecisi
         raise ValueError("地图观测和规划决策的数量必须一致")
     unique = {}
     rows = [unique.setdefault(id(obs), (len(unique), obs))[0] for obs in observations]
-    return MapPolicyBatch(collate_game_states([obs for _, obs in unique.values()], device=device),
+    return MapPolicyBatch(collate_map_observations(
+        [MapPolicyObservation.from_frame(obs) for _, obs in unique.values()], device=device),
                           torch.tensor(rows, device=device), _collate_map_steps(decisions, lookahead_depth, device))
 
 
+class MapEncoder(TokenEncoder):
+    def __init__(self, cfg: EntityEncoderConfig) -> None:
+        super().__init__(cfg, MAP_FIELDS)
+
+
 class PathTransformer(nn.Module):
-    def __init__(self, vocab_size: int, config: MapPolicyConfig) -> None:
+    def __init__(self, content_embedding: nn.Embedding, config: MapPolicyConfig) -> None:
         super().__init__()
         cfg = config
         width = cfg.path_hidden_size
         self.summary = nn.Parameter(torch.zeros(width))
-        self.node_type_embedding = nn.Embedding(vocab_size, width, padding_idx=0)
+        self.node_type_embedding = content_embedding
+        self.type_projection = (nn.Identity() if content_embedding.embedding_dim == width else
+                                nn.Linear(content_embedding.embedding_dim, width, bias=False))
+        self.path_context_embedding = nn.Embedding(2, width)
         self.relative_position_embedding = nn.Embedding(cfg.path_max_length, width)
         self.layers = nn.ModuleList(
             nn.TransformerEncoderLayer(
@@ -133,7 +156,9 @@ class PathTransformer(nn.Module):
         if length > limit:
             raise ValueError(f"路径长度 {length} 超出地图策略上限 {limit}")
         positions = torch.arange(length, device=ids.device)
-        tokens = self.node_type_embedding(ids.masked_fill(~mask, 0)) + self.relative_position_embedding(positions)
+        tokens = (self.type_projection(self.node_type_embedding(ids.masked_fill(~mask, 0)))
+                  + self.path_context_embedding.weight[int(context is not None)]
+                  + self.relative_position_embedding(positions))
         summary = self.summary.expand(len(ids), -1) if context is None else context
         encoded = torch.cat((summary[:, None], tokens), dim=1)
         padding = torch.cat((mask.new_zeros((len(ids), 1)), ~mask), dim=1)
@@ -151,12 +176,14 @@ class MapPolicyModel(nn.Module):
             raise ValueError("lookahead_depth 必须为正整数")
         if min(cfg.path_max_length, cfg.path_batch_size, cfg.path_layers, cfg.state_layers) < 1:
             raise ValueError("地图模型的路径上限、分块大小和 Transformer 层数必须为正数")
-        self.state_encoder = GameStateEntityEncoder(EntityEncoderConfig(
+        self.state_encoder = MapEncoder(EntityEncoderConfig(
             len(vocabulary), cfg.state_hidden_size, cfg.state_layers, cfg.state_attention_heads,
             cfg.state_ffn_dimension, cfg.state_pre_layer_norm, cfg.state_dropout,
         ))
-        self.path_transformer = PathTransformer(len(vocabulary), cfg)
-        self.gnn = ReverseDAGGNN.from_vocabulary(vocabulary, hidden_size=cfg.gnn_hidden_size) if cfg.use_gnn else None
+        self.path_transformer = PathTransformer(self.state_encoder.content_embedding, cfg)
+        self.gnn = (ReverseDAGGNN.from_vocabulary(vocabulary, hidden_size=cfg.gnn_hidden_size,
+                                              content_embedding=self.state_encoder.content_embedding)
+                    if cfg.use_gnn else None)
         self._rollout_cache = RolloutTopologyCache(self.gnn, max_maps=cfg.topology_cache_size) if self.gnn is not None else None
         topology_width = cfg.gnn_hidden_size if cfg.use_gnn else 0
         width = cfg.path_hidden_size
@@ -220,14 +247,15 @@ class MapPolicyModel(nn.Module):
         return self.score(batch)
 
     @torch.no_grad()
-    def plan(self, observations: Sequence[Obs], *, topologies: Sequence[MapTopology] | None = None,
+    def plan(self, observations: Sequence[Obs | MapPolicyObservation], *, topologies: Sequence[MapTopology] | None = None,
              parameter_version: int | None = None, generators: Sequence[torch.Generator] | None = None) -> tuple[MapPlan, ...]:
         """Reuse the unchanged entity state and topology across all choices of a complete plan."""
         device = next(self.parameters()).device
         cfg = self.config
-        graphs = tuple(topologies) if topologies is not None else tuple(MapTopology.from_map(obs.map) for obs in observations)
-        states = [PlanningGraph(obs, graph, cfg.path_max_length).initial for obs, graph in zip(observations, graphs, strict=True)]
-        _, state = self.state_encoder(collate_game_states(observations, device=device))
+        frames = [MapPolicyObservation.from_frame(obs) if isinstance(obs, Obs) else obs for obs in observations]
+        graphs = tuple(topologies) if topologies is not None else tuple(MapTopology.from_map(obs.map) for obs in frames)
+        states = [PlanningGraph(obs, graph, cfg.path_max_length).initial for obs, graph in zip(frames, graphs, strict=True)]
+        _, state = self.state_encoder(collate_map_observations(frames, device=device))
         encoded = self._encode_topologies(graphs, parameter_version)
         histories: list[list[MapSelection]] = [[] for _ in states]
         outputs: dict[int, MapPlan] = {}

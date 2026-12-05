@@ -31,7 +31,7 @@ Python reset 和 step 返回项目自有的 `Obs`。终止与卡住状态用 `ob
 
 - `RunSession.GetDecision` 根据当前流程构造 `Decision.Choices`。战斗候选以游戏的 `CanPlay`、`CanPlayTargeting` 等可用性检查为基础，也枚举药水及结束回合。地图、事件、奖励、商店和选牌各有对应流程。每个候选携带执行回调，`RunSession.Choose` 执行后由引擎推进到下一个决策点。
 - `Engine/MapPaths.cs` 为公开地图 DAG 提供永久连线，包括强制 Boss 连线。默认格式的地图动作对应合法下一真实节点，格式 31 可显式请求完整路径以做历史对照。
-- `Engine/Obs/PublicObservation.cs` 为六个角色编码统一的格式 32。Python 暴露 `CombatObservation`、`ResourceObservation`、`MapObservation`、`ActionCandidate` 和 `EntityVocabulary`。字段与兼容范围见 [公开观测格式](observation-schema.md)。
+- `Engine/Obs/PublicObservation.cs` 为六个角色编码格式 32 的传输帧。Python 在路由后提取各模型的专属输入。 [公开传输格式](observation-schema.md) · [三策略观测](policy-observations.md)
 - `Vocab.cs` 以 `engine/catalog/vocab.txt` 的行号映射实体和公开意图。词表只追加，编码先查 `aliases.txt`，如 `CARD.TWIN_SHOT` 沿用 `CARD.RAPID_SHOT` 的 ID。候选行和对象引用只在当前帧有效，实体词表 ID 在帧间复用。
 - `catalog/v0.114.0/catalog.json` 提供课程和离线工具用的静态数据。策略与价值网络共用公开状态。路线的候选特征来自有效节点的类型 ID 与相对位置。
 
@@ -45,22 +45,23 @@ actor 将观测、动作、行为对数概率、价值、奖励等封成轨迹�
 
 ## Combat Model 和 Resource Model
 
-`sts2rl.entity_models` 提供独立初始化的 `CombatModel` 和 `ResourceModel`。它们从格式 30 的公开观测读取词表 ID、类型、区域和动态数值。候选用帧内引用读取来源、目标实体在注意力之后的表示。价值头从公开状态的全局实体读取一个标量。
+`sts2rl.policy_observation` 从公开传输帧提取 Combat 和 Resource 的专属观测。两个模型使用各自的 Tokenizer、Encoder 和参数。候选用帧内引用读取来源、目标实体在注意力之后的表示。价值头读取状态 Token。 [字段、张量和引用](policy-observations.md)
 
 默认超参数来自 `sts2rl/entity_models.toml` 的 `[defaults]`。`[combat]` 与 `[resource]` 可分别覆盖。模型的 `from_config(path)` 可读取其他同结构的 TOML 文件。`vocab_size` 对应引擎词表大小。
 
 ```python
-from sts2rl.entity_models import CombatModel, ResourceModel, collate_entity_observations
+from sts2rl.entity_models import CombatModel, collate_combat_observations
+from sts2rl.policy_observation import CombatObservation
 
 combat = CombatModel()
-resource = ResourceModel()
-output = combat(collate_entity_observations([combat_obs]))
+observation = CombatObservation.from_frame(combat_obs, strategic_path=planned_node_type_ids)
+output = combat(collate_combat_observations([observation]))
 action_index = output.sampled_action[0].item()
 ```
 
 `action_distribution` 是按候选原行顺序排列的概率张量。批内填充位置的分数为负无穷，概率为 0。有合法动作时可以将抽样的行号直接传给 `env.step`。零候选行用 `-1` 表示无动作，对数概率及熵为 0，仍会返回状态价值。
 
-两个入口均接受可选 `StrategicPath(node_type_ids, valid_mask)`。路径和布尔掩码为 `[批大小, strategic_path_length]`，路径节点用 `MAPNODE:*` 内容 ID 表示。`True` 表示有效位置，省略路径或传入全 `False` 掩码表示空路径。两套模型目前以独立入口提供。
+Resource 使用 `ResourceObservation.from_frame` 和 `collate_resource_observations`。两个观测入口都接受完整已选路径的节点类型序列。已进入的首跳为距离 0，后续节点依序参与实体 Attention。空路径产生零个 Token。采样与回放保留同一份节点类型序列。
 
 ## Reverse DAG GNN
 
@@ -86,7 +87,7 @@ training_embeddings = gnn(topology)
 
 `sts2rl.map_policy.MapPolicyModel` 以自回归方式生成一条从当前位置到最终 Boss 的战略路径。首步区分合法真实节点，随后按节点类型选择。每个抽象前缀维护全部兼容的真实节点和可用飞靴次数。规划器使用反向可达性排除无法到达最终 Boss 的后继。双 Boss 地图只有走到第二个 Boss 才完成。
 
-每次决策穷举未来 `lookahead_depth` 层内合法的局部类型序列，默认 4 层。相同下一选择下，类型序列相同的局部路径合并，所有兼容节点仍参与后续展开。局部序列用类型和相对位置嵌入，经 Path Transformer 编码后在候选内取均值。每个首跳或节点类型只占 softmax 的一项。全局实体表征整条规划只计算一次。每一步另编码已经生成的前缀，并对每个节点类型候选的全部兼容真实节点取 GNN 向量均值。Critic 使用实际状态、前缀和当前候选上下文，在选择前估计价值。完成规划后，Critic 还会基于完整路线估计确定性首跳执行前的价值。
+每次决策穷举未来 `lookahead_depth` 层内合法的局部类型序列，默认 4 层。相同下一选择下，类型序列相同的局部路径合并，所有兼容节点仍参与后续展开。局部序列用类型和相对位置嵌入，经 Path Transformer 编码后在候选内取均值。每个首跳或节点类型只占 softmax 的一项。Map 专属状态 Tokenizer 读取持久资源和公开地图节点，沿整条规划复用一次状态编码。状态、路径和 GNN 分支读取同一份 Map 内容 Embedding，各自生成上下文。每一步另编码已经生成的前缀，并对每个节点类型候选的全部兼容真实节点取 GNN 向量均值。Critic 使用实际状态、前缀和当前候选上下文，在选择前估计价值。完成规划后，Critic 还会基于完整路线估计确定性首跳执行前的价值。
 
 ```python
 from sts2rl.map_policy import MapPolicyModel

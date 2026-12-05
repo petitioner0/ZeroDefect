@@ -1,13 +1,13 @@
 # Combat、Resource 与 Map 的观测和 Tokenization
 
-本文定义 v0.114.0 三策略的目标输入契约。路由以当前决策归属为准。Combat 处理出牌、回合结束和战斗中选牌，Resource 处理战斗外选牌和资源页面，Map 逐步生成完整路径。每个入口分别接收自己的 Observation，由各自的 Tokenizer 和 Encoder 生成策略与价值所需的上下文。三套模型各自持有可训练参数，词表 ID 和 Transformer Block 实现可以共用。
+v0.114.0 三策略按当前决策路由。Combat 处理出牌、回合结束和战斗中选牌，Resource 处理战斗外选牌和资源页面，Map 逐步生成完整路径。每个入口接收自己的 Observation，由各自的 Tokenizer 和 Encoder 生成策略与价值所需的上下文。三套模型各自持有可训练参数，共用词表 ID 和 Transformer Block 实现。
 
-## 现有字段审计
+## 传输帧与模型输入
 
 | 实际入口 | 审计结果 | 设计落点 |
 | --- | --- | --- |
 | C# `EncodePublic` → `sts2env.protocol` → `Obs` | 格式 32 同帧写入永久资源、地图和当前决策，战斗中另含战斗实体。退出战斗后仍写玩家生物行。Python 的三个命名视图各自覆盖一部分字段，详情如卡牌附属状态、选牌提示、商店、事件和任务仍需读取原始公开行。 | 把格式 32 作为本次审计的数据来源。路由后按下表构造三个类型化观测，策略入口直接接收角色观测。线协议的列宽、历史兼容列和保留位属于解码层。 |
-| `collate_game_states` → `GameStateEntityEncoder` | Combat、Resource 与 Map 的状态分支都接收整帧实体和相同的 `TOK_FEATS=30` 数值投影。Combat 和 Resource 虽然已独立初始化，当前仍使用同一个 Schema 和组批入口。 | 换成三个角色各自的字段提取、数值投影和实体 Encoder。 |
+| `sts2rl.policy_observation` → 角色 Tokenizer 和 Encoder | `Obs` 保留原始行号，三种角色 Observation 提取各自字段。 | 每类动态数值投影使用该模型实际声明的宽度。候选引用重映射到角色序列。 |
 | `_ActivePath.after_move` → Combat 或 Resource | 完整选中路径以节点 Token 参加实体 Attention，当前真实首跳标为相对距离 0。 | 各模型对有效路径节点编码。 |
 | `MapPolicyModel.plan`、`collate_map_steps` | 采样和 PPO 都使用已选前缀、局部路径 Transformer 与 Reverse DAG GNN。 | 分别编码真实状态、路径节点和拓扑。 |
 
@@ -17,7 +17,7 @@
 
 每个模型用自己的参数计算 `E_id(content_id) + E_type(token_type) + E_ctx(context) + W_type · x + E_pos(distance)`。其中 `x` 只包含该 Token 类型声明的有序字段，缺少数值的类型省略投影。Context 表示牌区、归属、页面或实体在当前决策中的角色。相对位置项用于路径节点。不同区域的同名卡、持有与待买的同名药水，以及 Map 的路径与 DAG 中相同类型的节点，均查本模型同一行基础 Embedding。附魔、任务、意图等带独立内容 ID 的对象可形成自己的 Token。
 
-每类数值单独打包为 `float32[N_type, k_type]`，配 `int64[N_type, 2]` 的批行和 Token 位置，经一次线性投影写回序列。布尔值用 0/1。HP、金币、伤害、层数等幅度用 `sign(x) * log1p(abs(x))`，显式坐标、槽位和位置索引保留原值。省略某类实体时该类记录数为 0。字段表中的 `k` 对应方括号内的数值字段数。
+每类数值单独打包为 `float32[N_type, k_type]`，配 `int64[N_type]` 的展平 Token 位置，经一次线性投影写回序列。布尔值用 0/1。HP、金币、伤害、层数等幅度用 `sign(x) * log1p(abs(x))`，显式坐标、槽位和位置索引保留原值。字段表中的 `k` 对应方括号内的数值字段数。
 
 - 词表 0 用作填充或无内容，1 表示未知内容。没有内容 ID 的有效 Token 依靠 Type 和 Context 区分，由有效掩码判定其是否存在。
 - `instance_id`、`owner_ref`、`action_index` 和地图 `node_id` 用于寻址。选中状态、牌区、真实球槽和公开牌堆顶位置属于输入信号。未知的抽牌顺序、隐藏 RNG、未来遭遇或奖励、卡牌静态评分和行动结果预演均排除。
@@ -81,11 +81,12 @@ Map 的完整动作由首跳真实 ID 和完整节点类型序列组成。每一
 
 | 张量 | Shape 和 dtype | 含义 |
 | --- | --- | --- |
-| 各自的 `content_id, type_id, context_id, owner_ref` | `[B_m,T_m]`，int64 | 角色专属序列。关联目标缺省为 −1。 |
+| 各自的 `content_ids, type_ids, context_ids` | `[B_m,T_m]`，int64 | 角色专属序列。 |
+| `relations` | `[N_links,3]`，int64 | 有所属关系的实体按批行、子实体位置和所属实体位置打包。 |
 | 各自的 `state_tokens`、`token_valid` | `[B_m,T_m,D_m]`，float 和 `[B_m,T_m]`，bool | 状态 Token 和有效位置。第 0 位始终是本模型状态读出 Token。 |
-| Combat、Resource 的 `relative_distance` | `[N_path]`，int64，另有 `[N_path,2]` 的路径 Token 位置 | 只为实际路径节点打包。空路径时 `N_path=0`。 |
+| Combat、Resource 的 `distances, position_rows` | 各 `[N_path]`，int64 | 实际路径节点的相对距离和展平 Token 位置。空路径时 `N_path=0`。 |
 | Combat、Resource 的 `action_kind, source_ref, target_ref` | 各 `[B_m,A_m]`，int64 | 动作类型、来源与目标的新 Token 位置。 |
-| Resource 的替代选项 ID、小游戏候选工具 | 分别为 `[N_alt]`、`[N_cell_actions]`，int64，各有 `[N,2]` 的候选位置 | 替代选项以内容 ID 表示。两种工具使用不同嵌入，坐标来自候选引用的格子 Token。 |
+| Resource 的替代选项 ID、小游戏候选工具 | 分别为 `[N_alt]`、`[N_cell_actions]`，int64，另有同形状的展平候选位置 | 替代选项以内容 ID 表示。两种工具使用不同嵌入，坐标来自候选引用的格子 Token。 |
 | Map 的前缀和局部路径 | 前缀为 `[B_m, 最大前缀长]`，局部路径为 `[C,L]` | 两者都按节点类型编码，布尔掩码标出各自的有效位置。 |
 | Map 的候选所属行和局部路径所属候选 | 候选索引为 `[合法选择总数]`，路径索引为 `[C]` | 用于聚合候选内的局部上下文，再把单个候选的 logit 回写到相应规划步。 |
 | 各自的 `action_mask, logits, probabilities` | 各 `[B_m,A_m]`，bool 或 float32 | Combat 和 Resource 按引擎行排序，Map 按该步的下一位置候选排序。 |
@@ -105,12 +106,10 @@ Tokenizer 构造 `source_instance_id → token_index` 的帧内索引，再映�
 | Resource `PICK_BUNDLE` | 把引擎的包编号解析成整包 Token 引用。包内卡始终通过所属关系参与这条候选的表示。 |
 | Resource `BUY`、`EVENT_OPTION`、`REST_OPTION` | 来源指向货架条目、事件选项或篝火选项。价格从货架条目读出。事件候选有引擎提供的提示物品时，以目标引用取其表示。 |
 | Resource `USE_POTION`、`DISCARD_POTION`、`MINIGAME_CELL` | 药水用实际持有实例。小游戏用 `(x,y)` 解析同一个棋盘格 Token，工具嵌入区分两种动作。 |
-| Map `MAP_MOVE` | 每行使用本帧状态读出、该行完整路径向量和该行真实首跳的 GNN 向量。多条路径可映射同一 GNN 向量。训练记录抽中的完整路径行及其概率。引擎收到 `step_map_node(next_node_id)`。 |
+| Map 虚拟选择和 `MAP_MOVE` | 首步按真实节点 ID 取 GNN 向量，后续按兼容真实节点取均值。各虚拟步使用前缀和该候选的合法局部前瞻，记录该步行号及概率。最终前缀是完整路径，引擎收到 `step_map_node(next_node_id)`。 |
 
 Combat 和 Resource 可复用现有评分头实现，输入为动作嵌入、Attention 后的来源与目标向量，以及本模型状态读出。采样得到的原始候选行直接传给 `env.step(action_index)`。Map 的状态价值从采样前的状态读出计算。
 
-## 实现所需的字段补充
+## 生产端提供的附加字段
 
-现有公开格式可以提供大部分输入。卡牌奖励旧区域将第三组及之后合并，完整组归属需由生产端提供帧内组引用。事件选项的公开数值当前只导出有限的数值列，生产端需同时提供相应的抽象参数 ID。持有遗物的公开计数当前缺少生命周期标识，Resource 和 Map 需要能识别跨房间有效的那部分。两种卡包已可从公开包区域按候选包索引重建，Crystal Sphere 的待选格可从现有候选坐标重建。相关入口见 [引擎候选构造](../game-v0.114.0/engine/Sts2Headless/Engine/RunSession.cs)、[奖励分组](../game-v0.114.0/engine/Sts2Headless/Engine/Obs/RunInfo.cs) 和 [地图枚举](../game-v0.114.0/engine/Sts2Headless/Engine/MapPaths.cs)。
-
-本阶段交付字段与模型输入设计。后续实现的边界到角色观测、组批、Encoder 和候选评分接口为止。
+格式 32 用所属记录表示奖励牌的组归属，用 `EVENTPARAM:*` 记录事件选项显示的数值，并标记跨房间有效的遗物计数。Resource 从公开包区域和候选包索引重建卡包，从合法坐标重建 Crystal Sphere 的待选格。 [公开传输字段](observation-schema.md) · [引擎候选构造](../game-v0.114.0/engine/Sts2Headless/Engine/RunSession.cs)

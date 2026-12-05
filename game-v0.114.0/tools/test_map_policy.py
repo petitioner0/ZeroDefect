@@ -10,7 +10,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
-from sts2env import ActionKind, DecisionKind, EntityVocabulary, Obs, TokenKind
+from sts2env import ActionKind, DecisionKind, EntityVocabulary, Obs, TokenKind, Zone
 from sts2env.protocol import CAND_FEATS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS, TOK_PRIV
 from sts2rl.entity_models import StrategicPath
 from sts2rl.map_gnn import MapTopology
@@ -99,6 +99,16 @@ class MapPolicyTest(unittest.TestCase):
         self.assertTrue(torch.isneginf(logits[~batch.steps.action_mask]).all())
 
     @torch.inference_mode()
+    def test_map_state_excludes_combat_records(self) -> None:
+        obs = frame()
+        extra = replace(obs, tok_ints=np.vstack((obs.tok_ints, [TokenKind.CARD, 4, Zone.HAND, -1, 0])),
+                        tok_feats=np.vstack((obs.tok_feats, np.ones((1, TOK_FEATS), dtype=np.float32))))
+        batch = collate_map_steps([obs, extra], [graph(obs).initial, graph(extra).initial], 4)
+        logits, values = self.model.score(batch)
+        torch.testing.assert_close(logits[0], logits[1])
+        torch.testing.assert_close(values[0], values[1])
+
+    @torch.inference_mode()
     def test_batched_plan_encodes_entities_once_and_reaches_boss(self) -> None:
         obs = frame()
         with patch.object(self.model.state_encoder, "forward", wraps=self.model.state_encoder.forward) as encoder:
@@ -130,12 +140,15 @@ class MapPolicyTest(unittest.TestCase):
 
     def test_cache_invalidation_and_training_gradients(self) -> None:
         obs = frame()
+        content = self.model.state_encoder.content_embedding
+        self.assertIs(self.model.path_transformer.node_type_embedding, content)
+        self.assertIs(self.model.gnn.node_type_embedding, content)
         batch = collate_map_steps([obs], [graph(obs).initial], 4)
         with patch.object(self.model.gnn, "forward", wraps=self.model.gnn.forward) as gnn:
             with torch.inference_mode():
                 for _ in range(2):
                     self.model.plan([obs], parameter_version=4)
-                self.model.gnn.update.bias.add_(1)
+                content.weight.add_(1)
                 self.model.plan([obs], parameter_version=4)
             self.assertEqual(gnn.call_count, 2)
             with self.assertRaisesRegex(ValueError, "rollout 拓扑缓存"):

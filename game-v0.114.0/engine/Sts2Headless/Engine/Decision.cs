@@ -72,6 +72,7 @@ public sealed class Decision(DecisionKind kind)
     public string Context { get; init; } = "";
     /// <summary>界面上看得到、但不是候选的对象（如药水栏满时待领、待买的药水，卡包里的每张牌）：按给定区域编码，价格写进药水的特征 2。</summary>
     public List<(object Obj, Zone Zone, float Price)> Shown { get; } = new();
+    public Dictionary<object, object> RewardCardGroups { get; } = new();
     /// <summary>版本 19（决策记录 227）：商店里买不起的商品（卡牌、遗物、药水本身，删牌为条目）与价格；观测按能力类记录挂在全局记录上。</summary>
     public List<(object Obj, float Price)> Locked { get; } = new();
 

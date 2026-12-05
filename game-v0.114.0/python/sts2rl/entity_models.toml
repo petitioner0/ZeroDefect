@@ -1,5 +1,5 @@
 [defaults]
-vocab_size = 2577
+vocab_size = 2685
 hidden_size = 256
 transformer_layers = 6
 attention_heads = 4

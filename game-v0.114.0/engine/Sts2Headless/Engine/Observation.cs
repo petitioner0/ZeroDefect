@@ -20,7 +20,7 @@ using MegaCrit.Sts2.Core.Runs;
 namespace Sts2Headless;
 
 /// <summary>实体记录的类型（导出给训练端，数值只追加不改）。</summary>
-public enum TokenKind { Pad = 0, Global = 1, Creature = 2, Power = 3, Card = 4, Relic = 5, Potion = 6, Orb = 7, MapNode = 8, Option = 9, Move = 10, SphereCell = 11, SelectPrompt = 12, SelectedCard = 13, RouteSummary = 14, CombatStat = 15, EncounterPool = 16, FutureContent = 17, Oracle = 20 }
+public enum TokenKind { Pad = 0, Global = 1, Creature = 2, Power = 3, Card = 4, Relic = 5, Potion = 6, Orb = 7, MapNode = 8, Option = 9, Move = 10, SphereCell = 11, SelectPrompt = 12, SelectedCard = 13, RouteSummary = 14, CombatStat = 15, EncounterPool = 16, FutureContent = 17, Oracle = 20, EventParameter = 21 }
 
 /// <summary>实体所在区域。</summary>
 public enum Zone { None = 0, Ally = 1, Enemy = 2, Hand = 3, Draw = 4, Discard = 5, Exhaust = 6, Deck = 7, Offer = 8, Play = 9, Pack1 = 10, Pack2 = 11, UpgradePreview = 12, RewardGroup1 = 13, RewardGroup2 = 14, RewardGroup3 = 15,

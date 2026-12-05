@@ -577,7 +577,11 @@ public sealed class RunSession : IDisposable
     internal static void ShowRewardCards(Decision d, RewardsSet set, CardReward cr)
     {
         var z = Observation.RewardZone(set, cr);
-        foreach (var c in cr.Cards) d.Shown.Add((c, z, 0));
+        foreach (var c in cr.Cards)
+        {
+            d.Shown.Add((c, z, 0));
+            d.RewardCardGroups[c] = cr;
+        }
     }
 
     static Decision CardRewardDecision(PendingCardReward cr)

@@ -4,9 +4,10 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
-from sts2env import ActionKind, ContentId, DecisionKind, NodeId, Obs
+from sts2env import ContentId, NodeId, Obs
 
 from .map_gnn import MapTopology
+from .policy_observation import MapPolicyObservation
 
 
 # The remaining allowance is part of virtual reachability, never a change to the player.
@@ -41,15 +42,17 @@ class PlannedPath:
 
 
 class PlanningGraph:
-    def __init__(self, observation: Obs, topology: MapTopology, max_length: int) -> None:
-        if observation.decision != DecisionKind.MAP or observation.map_boss_node_id is None:
+    def __init__(self, observation: Obs | MapPolicyObservation, topology: MapTopology, max_length: int) -> None:
+        frame = MapPolicyObservation.from_frame(observation) if isinstance(observation, Obs) else observation
+        map_obs = frame.map
+        if map_obs.boss_node_id is None:
             raise ValueError("地图规划需要格式 32 的地图决策帧")
         self.topology = topology
-        self.boss = NodeId(observation.map_boss_node_id)
+        self.boss = map_obs.boss_node_id
         nodes = {node.node_id: node for node in topology.nodes}
         self._types = {node.node_id: node.node_type_id for node in topology.nodes}
         boss_type = self._types[self.boss]
-        free_uses = observation.map_free_travel_uses
+        free_uses = map_obs.free_travel_uses
         layers = defaultdict(list)
         for node in topology.nodes:
             if node.node_type_id != boss_type:
@@ -70,15 +73,10 @@ class PlanningGraph:
                 minimum_cost[node.node_id] = min(cost + minimum_cost[child] for child, cost in reachable)
         self._minimum_cost = minimum_cost
 
-        map_obs = observation.map
         current = next((node.node_id for node in map_obs.nodes if node.current), None)
-        by_source = {node.entity.instance_id: node.node_id for node in map_obs.nodes}
         legal = dict(self._edges[current]) if current is not None else {}
         first = []
-        for kind, source, *_ in observation.cand_ints:
-            if kind != ActionKind.MAP_MOVE:
-                continue
-            node = by_source[int(source)]
+        for node in frame.legal_nodes:
             if current is not None and node not in legal:
                 continue
             remaining = free_uses - legal.get(node, 0)

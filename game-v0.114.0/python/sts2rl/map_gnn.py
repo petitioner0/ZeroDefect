@@ -97,24 +97,32 @@ class TopologyEmbeddings:
 
 
 class ReverseDAGGNN(nn.Module):
-    def __init__(self, node_type_ids: Iterable[ContentId], hidden_size: int = 64) -> None:
+    def __init__(self, node_type_ids: Iterable[ContentId], hidden_size: int = 64, *,
+                 content_embedding: nn.Embedding | None = None) -> None:
         super().__init__()
         types = sorted(set(node_type_ids))
         if not types or hidden_size < 1:
             raise ValueError("地图 GNN 需要节点类型词表和正数 hidden_size")
         self.hidden_size = hidden_size
-        self._type_rows = {node_type: row for row, node_type in enumerate(types)}
-        self.node_type_embedding = nn.Embedding(len(self._type_rows), hidden_size)
+        self._type_rows = ({node_type: row for row, node_type in enumerate(types)} if content_embedding is None
+                           else {node_type: node_type for node_type in types})
+        self.node_type_embedding = (nn.Embedding(len(types), hidden_size)
+                                    if content_embedding is None else content_embedding)
+        self.type_projection = (nn.Identity() if content_embedding is None else
+                                nn.Linear(content_embedding.embedding_dim, hidden_size))
         self.update = nn.Linear(2 * hidden_size, hidden_size)
 
     @classmethod
-    def from_vocabulary(cls, vocabulary: EntityVocabulary, hidden_size: int = 64) -> ReverseDAGGNN:
-        return cls([ContentId(i) for i, key in enumerate(vocabulary.keys) if key.startswith("MAPNODE:")], hidden_size)
+    def from_vocabulary(cls, vocabulary: EntityVocabulary, hidden_size: int = 64, *,
+                        content_embedding: nn.Embedding | None = None) -> ReverseDAGGNN:
+        return cls([ContentId(i) for i, key in enumerate(vocabulary.keys) if key.startswith("MAPNODE:")], hidden_size,
+                   content_embedding=content_embedding)
 
     def forward(self, topology: MapTopology) -> TopologyEmbeddings:
         """Recompute from the raw graph with autograd for training."""
         types = [self._type_rows[node.node_type_id] for node in topology.nodes]
-        own_types = self.node_type_embedding(self.node_type_embedding.weight.new_tensor(types, dtype=torch.long))
+        own_types = self.type_projection(
+            self.node_type_embedding(self.node_type_embedding.weight.new_tensor(types, dtype=torch.long)))
         encoded_rows = [own_types.new_zeros(self.hidden_size)]
         encoded_layers = []
         for layer in topology._layers:

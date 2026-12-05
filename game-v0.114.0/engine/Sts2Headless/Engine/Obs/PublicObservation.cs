@@ -15,12 +15,14 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Monsters;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using ByrdpipRelic = MegaCrit.Sts2.Core.Models.Relics.Byrdpip;
 
 namespace Sts2Headless;
 
@@ -29,6 +31,7 @@ public sealed partial class Observation
     public const int FirstPublicFormat = 30, MapPathFormat = 31, FormatVersion = 32;
     public static bool UsesPublicFormat => (FormatOverride ?? FormatVersion) >= FirstPublicFormat;
     public static bool UsesMapPaths => (FormatOverride ?? FormatVersion) == MapPathFormat;
+    static bool UsesPolicyFields => (FormatOverride ?? FormatVersion) >= FormatVersion;
     bool _public;
 
     readonly record struct ActionCandidate(ActionKind Kind, int Source, int Target, int ContentId,
@@ -54,6 +57,9 @@ public sealed partial class Observation
             foreach (var option in currentEvent.CurrentOptions.Where(o => o.IsLocked)) PublicRef(option);
         foreach (var (obj, zone, price) in d.Shown) PublicRef(obj, zone, price);
         foreach (var (obj, price) in d.Locked) PublicRef(obj, Zone.Offer, price);
+        if (UsesPolicyFields)
+            foreach (var (card, group) in d.RewardCardGroups)
+                TI[_index[card] * TokInts + 3] = PublicRef(group);
 
         foreach (var choice in d.Choices)
         {
@@ -148,7 +154,11 @@ public sealed partial class Observation
         _f[2] = creature.Block; _f[3] = creature.IsAlive ? 1 : 0;
         _f[4] = creature.CombatState != null && IsHittableM(creature) ? 1 : 0;
         _f[5] = creature.IsPlayer ? 1 : 0; _f[6] = reviving ? 1 : 0; _f[7] = showHp ? 1 : 0;
-        if (creature.Monster is TestSubject subject && TestSubjectRespawns?.GetValue(subject) is int phase) _f[8] = phase;
+        if (creature.Monster is TestSubject subject && TestSubjectRespawns?.GetValue(subject) is int phase)
+        {
+            _f[8] = phase;
+            if (UsesPolicyFields) _f[9] = 1;
+        }
         int owner = Emit(creature, TokenKind.Creature,
             Vocab.Id(creature.Monster as AbstractModel ?? creature.Player?.Character), zone, -1, 0);
         foreach (var power in creature.Powers)
@@ -261,6 +271,13 @@ public sealed partial class Observation
         _f[2] = relic.IsUsedUp ? 1 : 0; _f[3] = relic.IsWax ? 1 : 0;
         _f[4] = relic.IsMelted || relic.Status == RelicStatus.Disabled ? 1 : 0;
         _f[5] = relic.Status == RelicStatus.Active ? 1 : 0; _f[10] = price;
+        // These display counters derive from relic state saved across rooms in v0.114.0.
+        if (UsesPolicyFields && relic.ShowCounter && relic is (
+            BoneTea or BookOfFiveRings or ByrdpipRelic or EmberTea or FakeHappyFlower or FishingRod or
+            GalacticDust or Girya or HappyFlower or IronClub or JossPaper or LastingCandy or Nunchaku or
+            PaelsTooth or PaelsWing or Pendulum or PenNib or PollinousCore or PumpkinCandle or
+            SilverCrucible or SwordOfStone or ToyBox or TuningFork or WingedBoots or WongosMysteryTicket))
+            _f[6] = 1;
         if (relic is MegaCrit.Sts2.Core.Models.Relics.Wuppy wuppy) { _f[8] = wuppy.CurrentHp; _f[9] = wuppy.MaxHp; }
         return Emit(relic, TokenKind.Relic, Vocab.Id(relic), zone, -1, 0);
     }
@@ -355,18 +372,25 @@ public sealed partial class Observation
         string template = option.Title.GetRawText() + "\n" + option.Description.GetRawText();
         var referenced = Regex.Matches(template, @"\{([A-Za-z_]\w*)").Select(m => m.Groups[1].Value)
             .Distinct().Order(StringComparer.Ordinal);
+        List<(string Key, float Value)> parameters = [];
         foreach (string key in referenced)
         {
-            if (col >= 12) break;
             if (key == "EntrantNumber" || !vars.TryGetValue(key, out object? value)) continue;
             float? number = value switch
             {
                 DynamicVar v => (float)v.BaseValue,
                 int i => i, decimal m => (float)m, bool b => b ? 1 : 0, _ => null,
             };
-            if (number is { } n) _f[col++] = n;
+            if (number is not { } n) continue;
+            if (col < 12) _f[col++] = n;
+            if (UsesPolicyFields) parameters.Add((key, n));
         }
         int owner = Emit(option, TokenKind.Option, Vocab.IdQuiet(Vocab.EventOption(option.TextKey)), Zone.Offer, -1, Vocab.Id(option.Relic));
+        foreach (var (key, value) in parameters)
+        {
+            Begin(); _f[0] = value;
+            Emit(null, TokenKind.EventParameter, Vocab.Id("EVENTPARAM:" + key), Zone.Offer, owner, 0);
+        }
         foreach (var relic in (option.HoverTips ?? []).OfType<MegaCrit.Sts2.Core.HoverTips.HoverTip>()
                      .Select(t => t.CanonicalModel).OfType<RelicModel>().Distinct())
         {

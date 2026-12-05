@@ -111,6 +111,9 @@ class TokenKind(IntEnum):
     ORACLE = 20     # 预知记录（决策记录 280，格式版本不变）：reset 带 privileged 与 oracle 时，整局模式战斗外的帧才有——近期卡牌奖励、药水、精英遗物、遗物袋、问号房的推算结果；特权，只进价值头
 
 
+    EVENT_PARAMETER = 21
+
+
 class Zone(IntEnum):
     NONE = 0
     ALLY = 1
