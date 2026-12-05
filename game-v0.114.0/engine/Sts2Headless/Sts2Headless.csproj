@@ -9,8 +9,6 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <InvariantGlobalization>false</InvariantGlobalization>
     <ServerGarbageCollection>false</ServerGarbageCollection>
-    <!-- 游戏程序集所在目录：从安装目录复制到本地，按版本分目录，不入库。版本写在 engine/game_version.txt（engine/Directory.Build.props 读它） -->
-    <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,5 +24,12 @@
     <RuntimeHostConfigurationOption Include="Sts2Vocab" Value="$(MSBuildProjectDirectory)/../catalog/vocab.txt" />
     <RuntimeHostConfigurationOption Include="Sts2NoDownsideRelics" Value="$(MSBuildProjectDirectory)/../catalog/no_downside_relics.txt" />
   </ItemGroup>
+
+  <Target Name="ValidateSts2References" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(Sts2GameVersion)' != '$(Sts2SupportedGameVersion)'"
+           Text="This checkout supports Slay the Spire 2 $(Sts2SupportedGameVersion). Requested version: $(Sts2GameVersion)." />
+    <Error Condition="'%(Reference.HintPath)' != '' and !Exists('%(Reference.HintPath)')"
+           Text="Missing game assembly: %(Reference.HintPath). Prepare the matching game files or pass -p:Sts2GameDir=&lt;path&gt;." />
+  </Target>
 
 </Project>

@@ -1,0 +1,496 @@
+"""Collect whole episodes with three versioned policies and replay their PPO inputs."""
+from __future__ import annotations
+
+from collections import OrderedDict, defaultdict
+from collections.abc import Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from random import Random
+from time import perf_counter, process_time
+from uuid import uuid4
+
+import numpy as np
+import torch
+from torch import Tensor
+from torch.distributions import Categorical
+
+from sts2env import EngineError, Obs, TokenKind, VecEnv
+from sts2env.protocol import FORMAT_VERSION
+
+from .decision_router import ModelRole, route_decision
+from .entity_models import CombatModel, EntityBatch, ResourceModel, StrategicPath, collate_entity_observations
+from .map_gnn import MapTopology
+from .map_planning import MapDecision, PlannedPath, PlanningGraph
+from .map_policy import MapPolicyBatch, MapPolicyModel, collate_map_steps
+from .terminal_reward import TerminalReward
+from .precision import network_precision
+
+
+PolicyModel = CombatModel | ResourceModel | MapPolicyModel
+
+
+def model_role(model: PolicyModel) -> ModelRole:
+    if isinstance(model, MapPolicyModel):
+        return ModelRole.MAP
+    if isinstance(model, CombatModel):
+        return ModelRole.COMBAT
+    return ModelRole.RESOURCE
+
+
+@dataclass(frozen=True)
+class PolicyVersions:
+    combat: int
+    resource: int
+    map: int
+
+    def __getitem__(self, model: ModelRole) -> int:
+        return getattr(self, model.value)
+
+
+@dataclass(frozen=True, init=False)
+class RolloutPolicies:
+    """Capture together at publication, between optimizer steps on the source models."""
+
+    versions: PolicyVersions
+    _models: dict[ModelRole, PolicyModel] = field(repr=False, compare=False)
+    environment_discounts: dict[ModelRole, tuple[float, float]]
+    lambda_plan: float
+
+    def __init__(self, combat: CombatModel, resource: ResourceModel, map_model: MapPolicyModel,
+                 versions: PolicyVersions, *, device: torch.device | str | None = None,
+                 environment_discounts: dict[ModelRole, tuple[float, float]] | None = None, lambda_plan: float = 1.0) -> None:
+        if any(m.config.strategic_path_conditioning and m.config.strategic_path_length < map_model.config.path_max_length
+               for m in (combat, resource)):
+            raise ValueError("战斗与资源模型的路径上限必须容纳完整地图路径")
+        models = {ModelRole.COMBAT: combat, ModelRole.RESOURCE: resource, ModelRole.MAP: map_model}
+        object.__setattr__(self, "versions", versions)
+        object.__setattr__(self, "environment_discounts", dict(environment_discounts) if environment_discounts is not None
+                           else {role: (1.0, 0.99) for role in ModelRole})
+        object.__setattr__(self, "lambda_plan", lambda_plan)
+        object.__setattr__(self, "_models", {
+            role: deepcopy(model).to(device=device).eval().requires_grad_(False) for role, model in models.items()
+        })
+
+
+@dataclass(frozen=True)
+class PathContext:
+    node_type_ids: tuple[int, ...] = ()
+    valid_mask: tuple[bool, ...] = ()
+
+
+EMPTY_PATH = PathContext()
+
+
+class StepType(StrEnum):
+    VIRTUAL = "virtual"
+    ENVIRONMENT = "environment"
+
+
+@dataclass(frozen=True)
+class RolloutStep:
+    observation: Obs
+    strategic_path: PathContext
+    candidate_mask: bytes | tuple[bool, ...]  # original frame order, before batch padding
+    action_index: int
+    old_log_prob: float
+    old_value: float
+    model: ModelRole
+    episode_id: str
+    environment_step: int
+    model_step: int
+    policy_version: int
+    map_decision: MapDecision | None = None
+    selected_path: PlannedPath | None = None
+    step_type: StepType = StepType.ENVIRONMENT
+    reward: float = 0.0
+    gamma: float = 1.0
+    gae_lambda: float = 0.99
+    terminated: bool = False
+
+    @property
+    def candidates(self) -> tuple:
+        return self.observation.actions if self.map_decision is None else self.map_decision.choices
+
+
+@dataclass(frozen=True)
+class EpisodeTrajectory:
+    episode_id: str
+    steps: tuple[RolloutStep, ...]
+    final_observation: Obs | None
+    termination: str  # game_over, stuck, step_limit, engine_error
+    error: str | None = None
+    terminal_reward: TerminalReward | None = None
+    bootstrap_value: float | None = None
+
+    def for_model(self, model: ModelRole) -> tuple[RolloutStep, ...]:
+        return tuple(step for step in self.steps if step.model == model)
+
+
+@dataclass(frozen=True)
+class RolloutBatch:
+    versions: PolicyVersions
+    episodes: tuple[EpisodeTrajectory, ...]
+
+
+@dataclass(frozen=True)
+class RolloutOptions:
+    infer_wait_ms: float = 0.0
+    max_inference_batch: int = 64
+    bf16: bool = False
+
+    def __post_init__(self) -> None:
+        if self.infer_wait_ms < 0 or self.max_inference_batch < 1:
+            raise ValueError("推理等待不能为负，推理批容量必须为正")
+
+
+@dataclass
+class RolloutProfile:
+    seconds: float = 0.0
+    python_cpu_seconds: float = 0.0
+    engine_cpu_seconds: float | None = None
+    ipc_wait_seconds: float = 0.0
+    request_send_seconds: float = 0.0
+    decode_seconds: float = 0.0
+    collate_seconds: float = 0.0
+    forward_seconds: float = 0.0
+    sampling_seconds: float = 0.0
+    wire_bytes: int = 0
+    rollout_buffer_bytes_estimate: int = 0
+    interactions: int = 0
+    frames: int = 0
+    live_slots_peak: int = 0
+    gnn_cache_hits: int = 0
+    gnn_cache_misses: int = 0
+    topology_cache_hits: int = 0
+    topology_cache_misses: int = 0
+    batch_rows: dict[str, int] = field(default_factory=dict)
+    batch_counts: dict[str, int] = field(default_factory=dict)
+    batch_max: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _ActivePath:
+    act: int
+    entered_node: int
+    context: PathContext
+
+    @classmethod
+    def after_move(cls, step: RolloutStep, selected: PlannedPath) -> _ActivePath:
+        types = selected.node_type_ids
+        return cls(step.observation.act, selected.next_node_id, PathContext(types, (True,) * len(types)))
+
+    def matches(self, obs: Obs) -> bool:
+        if self.act != obs.act:
+            return False
+        current = (obs.tok_ints[:, 0] == TokenKind.MAP_NODE) & (obs.tok_feats[:, 4] == 1)
+        coords = obs.tok_feats[current, :2]
+        return len(coords) == 1 and tuple(coords[0]) == (self.entered_node >> 16, self.entered_node & 0xffff)
+
+
+@dataclass
+class _Episode:
+    policy_rng: torch.Generator = field(repr=False)
+    episode_id: str = field(default_factory=lambda: uuid4().hex)
+    steps: list[RolloutStep] = field(default_factory=list)
+    counts: dict[ModelRole, int] = field(default_factory=lambda: defaultdict(int))
+    path: _ActivePath | None = None
+    observation: Obs | None = None
+    pending: RolloutStep | None = None
+    environment_steps: int = 0
+
+    def record(self, step: RolloutStep) -> None:
+        self.steps.append(step)
+        self.counts[step.model] += 1
+
+    def receive(self, obs: Obs) -> None:
+        step = self.pending
+        if step is not None:
+            self.record(replace(step, terminated=obs.done and not obs.stuck))
+            self.environment_steps += 1
+            if step.selected_path is not None:
+                self.path = _ActivePath.after_move(step, step.selected_path)
+            self.pending = None
+        if self.path is not None and not self.path.matches(obs):
+            self.path = None
+        self.observation = obs
+
+    def finish(self, termination: str, error: str | None = None, *,
+               bootstrap_value: float | None = None) -> EpisodeTrajectory:
+        return EpisodeTrajectory(self.episode_id, tuple(self.steps), self.observation, termination, error,
+                                 bootstrap_value=bootstrap_value)
+
+
+def collate_path_contexts(paths: Sequence[PathContext], width: int, device: torch.device) -> StrategicPath:
+    ids = np.zeros((len(paths), width), dtype=np.int64)
+    mask = np.zeros((len(paths), width), dtype=bool)
+    for row, path in enumerate(paths):
+        length = len(path.node_type_ids)
+        ids[row, :length] = path.node_type_ids
+        mask[row, :length] = path.valid_mask
+    return StrategicPath(torch.as_tensor(ids, device=device), torch.as_tensor(mask, device=device))
+
+
+def policy_sampling_seeds(count: int, seed: int | None = None) -> tuple[int, ...]:
+    """Allocate distinct CPU generator seeds independently of any game seed."""
+    return tuple(Random(seed).sample(range(2**32), count))
+
+
+class RoutedRolloutCollector:
+    """Refill free engine slots and coalesce ready frames by their sole owner."""
+
+    def __init__(self, env: VecEnv, options: RolloutOptions = RolloutOptions()) -> None:
+        self.env = env
+        self.options = options
+        self.profile = RolloutProfile()
+        self._topologies: OrderedDict[bytes, MapTopology] = OrderedDict()
+
+    def _topology(self, obs: Obs, capacity: int) -> MapTopology:
+        is_node = obs.tok_ints[:, 0] == TokenKind.MAP_NODE
+        feats = obs.tok_feats[is_node]
+        # Permanent node types, coordinates and edges. Visibility and visit markers vary per frame.
+        key = obs.tok_ints[is_node, 1].tobytes() + feats[:, :2].tobytes() + feats[:, 5:].tobytes()
+        graph = self._topologies.get(key)
+        if graph is not None:
+            self.profile.topology_cache_hits += 1
+            self._topologies.move_to_end(key)
+            return graph
+        self.profile.topology_cache_misses += 1
+        graph = MapTopology.from_map(obs.map)
+        self._topologies[key] = graph
+        if len(self._topologies) > capacity:
+            self._topologies.popitem(last=False)
+        return graph
+
+    def _bootstrap(self, obs: Obs, episode: _Episode, policies: RolloutPolicies) -> float:
+        role = route_decision(obs)
+        model = policies._models[role]
+        device = next(model.parameters()).device
+        with network_precision(device, self.options.bf16):
+            if isinstance(model, MapPolicyModel):
+                cfg = model.config
+                graph = self._topology(obs, cfg.topology_cache_size)
+                decision = PlanningGraph(obs, graph, cfg.path_max_length).initial
+                batch = collate_map_steps([obs], [decision], cfg.lookahead_depth, device=device)
+                _, value = model.score(batch, parameter_version=policies.versions[role])
+            else:
+                path = None
+                if model.config.strategic_path_conditioning:
+                    context = episode.path.context if episode.path else EMPTY_PATH
+                    path = collate_path_contexts([context], model.config.strategic_path_length, device)
+                _, value = model.score(collate_entity_observations([obs], device=device), path)
+        return value.item()
+
+    @torch.inference_mode()
+    def collect(self, requests: Sequence[dict], policies: RolloutPolicies, *,
+                max_steps: int | None = None, policy_seeds: Sequence[int] | None = None) -> RolloutBatch:
+        if not requests or not len(self.env) or self.env.pending:
+            raise ValueError("采样需要空闲的 VecEnv 和至少一个请求")
+        if max_steps is not None and max_steps < 1:
+            raise ValueError("max_steps 必须为正数")
+
+        seeds = policy_sampling_seeds(len(requests)) if policy_seeds is None else tuple(policy_seeds)
+        if len(seeds) != len(requests) or len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
+            raise ValueError("每条轨迹需要一个不同的 32 位无符号策略采样种子")
+        self.profile = profile = RolloutProfile()
+        started, cpu_started = perf_counter(), process_time()
+        decode_started = self.env.decode_seconds
+        send_started = self.env.send_seconds
+        engine_started = self.env.cpu_seconds()
+        jobs = iter(range(len(requests)))
+        active: dict[int, tuple[int, _Episode]] = {}
+        finished: dict[int, EpisodeTrajectory] = {}
+        map_model = policies._models[ModelRole.MAP]
+        cache = map_model._rollout_cache
+        cache_hits, cache_misses = (cache.hits, cache.misses) if cache is not None else (0, 0)
+
+        def reset_slot(slot: int) -> None:
+            index = next(jobs, None)
+            if index is None:
+                return
+            request = requests[index]
+            active[slot] = (index, _Episode(torch.Generator(device="cpu").manual_seed(seeds[index])))
+            reset = {"auto_gold": False, "auto_relics": False} | request
+            self.env.send(slot, dict(reset, op="reset", obs_format=FORMAT_VERSION, map_moves_only=True, auto_single=False))
+
+        for slot in range(min(len(self.env), len(requests))):
+            reset_slot(slot)
+        profile.live_slots_peak = len(active)
+        while self.env.pending:
+            ready: dict[ModelRole, list[tuple[int, Obs]]] = defaultdict(list)
+            waiting = perf_counter()
+            responses = self.env.recv_ready()
+            if self.options.infer_wait_ms and len(responses) < self.options.max_inference_batch:
+                deadline = perf_counter() + self.options.infer_wait_ms / 1000
+                while self.env.pending and len(responses) < self.options.max_inference_batch:
+                    remaining = deadline - perf_counter()
+                    if remaining <= 0 or not (more := self.env.recv_ready(timeout=remaining)):
+                        break
+                    responses.extend(more)
+            profile.ipc_wait_seconds += perf_counter() - waiting
+            for slot, response in responses:
+                index, episode = active[slot]
+                if isinstance(response, EngineError):
+                    finished[index] = episode.finish("engine_error", str(response))
+                    del active[slot]
+                    reset_slot(slot)
+                    continue
+                profile.frames += 1
+                profile.wire_bytes += response.wire_bytes
+                profile.interactions += episode.pending is not None
+                episode.receive(response)
+                if response.done:
+                    finished[index] = episode.finish("game_over")
+                elif response.stuck:
+                    finished[index] = episode.finish("stuck")
+                elif max_steps is not None and episode.environment_steps >= max_steps:
+                    finished[index] = episode.finish("step_limit", bootstrap_value=self._bootstrap(response, episode, policies))
+                else:
+                    ready[route_decision(response)].append((slot, response))
+                    continue
+                del active[slot]
+                reset_slot(slot)
+
+            for role, frames in ready.items():
+                cap = self.options.max_inference_batch
+                if len(frames) > cap:
+                    frames.sort(key=lambda pair: (pair[1].num_actions, len(pair[1].tok_ints)))
+                model = policies._models[role]
+                version = policies.versions[role]
+                gamma, lam = policies.environment_discounts[role]
+                device = next(model.parameters()).device
+                for start in range(0, len(frames), cap):
+                    slots, observations = zip(*frames[start:start + cap])
+                    episodes = [active[slot][1] for slot in slots]
+                    contexts = tuple(episode.path.context if episode.path else EMPTY_PATH for episode in episodes)
+                    key = role.value
+                    profile.batch_rows[key] = profile.batch_rows.get(key, 0) + len(slots)
+                    profile.batch_counts[key] = profile.batch_counts.get(key, 0) + 1
+                    profile.batch_max[key] = max(profile.batch_max.get(key, 0), len(slots))
+                    began = perf_counter()
+                    if isinstance(model, MapPolicyModel):
+                        graphs = [self._topology(obs, model.config.topology_cache_size) for obs in observations]
+                        profile.collate_seconds += perf_counter() - began
+                        began = perf_counter()
+                        with network_precision(device, self.options.bf16):
+                            plans = model.plan(observations, topologies=graphs, parameter_version=version,
+                                               generators=[episode.policy_rng for episode in episodes])
+                        profile.forward_seconds += perf_counter() - began
+                        began = perf_counter()
+                        for slot, obs, episode, plan in zip(slots, observations, episodes, plans):
+                            context = PathContext(plan.path.node_type_ids, (True,) * len(plan.path.node_type_ids))
+                            for selection in plan.selections:
+                                episode.record(RolloutStep(
+                                    obs, EMPTY_PATH, b"\x01" * len(selection.decision.choices),
+                                    selection.action_index, selection.log_prob, selection.value, role, episode.episode_id,
+                                    obs.steps, episode.counts[role], version, map_decision=selection.decision,
+                                    step_type=StepType.VIRTUAL, gamma=1.0, gae_lambda=policies.lambda_plan,
+                                ))
+                            episode.pending = RolloutStep(
+                                obs, context, b"\x01", 0, 0.0, plan.execution.value, role,
+                                episode.episode_id, obs.steps, episode.counts[role], version,
+                                map_decision=plan.execution.decision, selected_path=plan.path, gamma=gamma, gae_lambda=lam,
+                            )
+                            self.env.send_step_map_node(slot, plan.path.next_node_id)
+                        profile.sampling_seconds += perf_counter() - began
+                        continue
+
+                    batch = collate_entity_observations(observations, device=device)
+                    path = None
+                    if model.config.strategic_path_conditioning:
+                        path = collate_path_contexts(contexts, model.config.strategic_path_length, device)
+                    profile.collate_seconds += perf_counter() - began
+                    began = perf_counter()
+                    with network_precision(device, self.options.bf16):
+                        logits, values = model.score(batch, path)
+                    log_probs = logits.float().log_softmax(-1).cpu()
+                    values = values.float().tolist()
+                    profile.forward_seconds += perf_counter() - began
+                    began = perf_counter()
+                    for row, (slot, obs, context, episode, value) in enumerate(zip(slots, observations, contexts, episodes, values)):
+                        row_log_probs = log_probs[row, :obs.num_actions]
+                        action = torch.multinomial(row_log_probs.exp(), 1, generator=episode.policy_rng).item()
+                        episode.pending = RolloutStep(
+                            obs, context, b"\x01" * obs.num_actions, action, row_log_probs[action].item(), value, role,
+                            episode.episode_id, obs.steps, episode.counts[role], version, gamma=gamma, gae_lambda=lam,
+                        )
+                        self.env.send_step(slot, action)
+                    profile.sampling_seconds += perf_counter() - began
+
+        profile.seconds = perf_counter() - started
+        profile.python_cpu_seconds = process_time() - cpu_started
+        profile.decode_seconds = self.env.decode_seconds - decode_started
+        profile.request_send_seconds = self.env.send_seconds - send_started
+        engine_finished = self.env.cpu_seconds()
+        if engine_started is not None and engine_finished is not None:
+            profile.engine_cpu_seconds = max(0.0, engine_finished - engine_started)
+        profile.rollout_buffer_bytes_estimate = profile.wire_bytes + sum(
+            len(step.candidate_mask) for episode in finished.values() for step in episode.steps
+        )
+        if cache is not None:
+            profile.gnn_cache_hits, profile.gnn_cache_misses = cache.hits - cache_hits, cache.misses - cache_misses
+        return RolloutBatch(policies.versions, tuple(finished[i] for i in range(len(requests))))
+
+
+@dataclass(frozen=True)
+class PPOBatch:
+    versions: PolicyVersions
+    steps: tuple[RolloutStep, ...]
+    inputs: EntityBatch | MapPolicyBatch
+    strategic_path: StrategicPath | None
+    actions: Tensor
+    old_log_prob: Tensor
+    old_value: Tensor
+
+    def evaluate(self, model: PolicyModel, *, bf16: bool = False) -> tuple[Tensor, Tensor, Tensor]:
+        """Recompute log probability of the recorded action, value and entropy with gradients."""
+        with network_precision(self.actions.device, bf16):
+            if isinstance(self.inputs, MapPolicyBatch):
+                logits, value = model.score(self.inputs)
+            else:
+                logits, value = model.score(self.inputs, self.strategic_path)
+        dist = Categorical(logits=logits.float())
+        return dist.log_prob(self.actions), value.float(), dist.entropy()
+
+
+def collate_ppo(batches: Sequence[RolloutBatch], model: PolicyModel) -> PPOBatch:
+    """Keep behavior-policy cohorts separate; preserve episode and decision order."""
+    if not batches or any(batch.versions != batches[0].versions for batch in batches):
+        raise ValueError("PPO 组批需要相同的三模型采样版本")
+    versions = batches[0].versions
+    role = model_role(model)
+    steps = tuple(step for batch in batches for episode in batch.episodes for step in episode.for_model(role))
+    return collate_ppo_steps(steps, model, versions)
+
+
+def collate_ppo_steps(steps: tuple[RolloutStep, ...], model: PolicyModel, versions: PolicyVersions) -> PPOBatch:
+    """Collate only one model's minibatch, retaining original action indices."""
+    role = model_role(model)
+    if not steps or any(step.model != role or step.policy_version != versions[role] for step in steps):
+        raise ValueError(f"PPO 组批缺少一致的 {role} 采样记录")
+
+    device = next(model.parameters()).device
+    observations = [step.observation for step in steps]
+    path = None
+    if isinstance(model, MapPolicyModel):
+        inputs = collate_map_steps(observations, [step.map_decision for step in steps],
+                                   model.config.lookahead_depth, device=device)
+    else:
+        inputs = collate_entity_observations(observations, device=device)
+        if model.config.strategic_path_conditioning:
+            path = collate_path_contexts([step.strategic_path for step in steps], model.config.strategic_path_length, device)
+    mask = inputs.steps.action_mask if isinstance(inputs, MapPolicyBatch) else inputs.candidate_mask
+    validate_recorded_actions(steps, mask)
+    return PPOBatch(versions, steps, inputs, path,
+                    torch.tensor([step.action_index for step in steps], device=device),
+                    torch.tensor([step.old_log_prob for step in steps], device=device, dtype=torch.float32),
+                    torch.tensor([step.old_value for step in steps], device=device, dtype=torch.float32))
+
+
+def validate_recorded_actions(steps: Sequence[RolloutStep], mask: Tensor) -> None:
+    for step, row in zip(steps, mask.tolist()):
+        count = step.observation.num_actions if step.map_decision is None else len(step.map_decision.choices)
+        if bytes(row[:count]) != bytes(step.candidate_mask) or not (
+            0 <= step.action_index < count and row[step.action_index]
+        ):
+            raise ValueError("候选掩码与采样记录不一致")

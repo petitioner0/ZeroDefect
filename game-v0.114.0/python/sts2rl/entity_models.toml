@@ -1,0 +1,15 @@
+[defaults]
+vocab_size = 2577
+hidden_size = 256
+transformer_layers = 6
+attention_heads = 4
+ffn_dimension = 1024
+pre_layer_norm = true
+dropout = 0.0
+policy_hidden_size = 256
+critic_hidden_size = 256
+strategic_path_length = 32
+
+[combat]
+
+[resource]

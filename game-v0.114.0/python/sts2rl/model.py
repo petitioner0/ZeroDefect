@@ -3,7 +3,7 @@
 记录嵌入 = 词表 ID 嵌入 + 附加 ID 嵌入 + 类型、区域嵌入 + 数值特征的线性映射。
 能力的嵌入加到所属生物上；怪物的招式预告（当前这一招及之后几招）经一个小 MLP 加到所属怪物上，最后一层清零初始化；汇总槽（抽牌堆、弃牌堆、消耗堆、牌组、已有遗物）取平均，作为 5 个额外记录参与注意力。
 候选得分 = MLP([A 的表示, B 的表示, 动作类型嵌入, 候选词表嵌入, 候选数值, 全局表示])。
-价值网络另外读取“抽牌堆顶部”的特权汇总（按真实顺序加权），策略网络看不到。
+格式 30 的价值网络与策略网络共用公开实体输入。
 牌组打分头（deck_score）读同一个编码器在“局面视图”（features.deck_view）上的全局表示，预测这副牌打本幕 Boss 的成绩。
 整局里的局外决策（选路线、抓牌、事件、商店、休息处，见 features 的 macro）用单独的候选打分头和价值头，与战斗共用编码器：
 两类决策的回报尺度、时间跨度都不同，共用一个头时互相干扰。旧检查点没有这两个头，加载时从战斗的头复制，输出不变。
@@ -19,10 +19,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import features as _features
-from .content import content_table, legacy_content_names, remap_columns
 from sts2env.protocol import TokenKind, Zone
 
 from .features import N_POOLS
+from .path_features import add_candidate_paths, relative_position_weights
 
 
 @dataclass
@@ -37,9 +37,8 @@ class ModelConfig:
     n_actions: int = 32
     n_decisions: int = 16
     n_modes: int = 4                # 对局模式：0 战斗课程，1 整局
-    # 内容先验追加附魔效果表的各列（content.enchant_effects，决策记录 180）；False 为原来的表。打开后旧检查点照常载入（新列补 0）
+    # 接受历史检查点配置，格式 30 的实体编码不读取内容先验。
     content_enchant: bool = False
-    # 内容先验再追加卡牌升级后变化的各列（决策记录 264：费用、关键字、数值变量的变化）；排在最后、清零映射，打开时输出不变
     content_upgrade: bool = False
     # 观测格式版本 16 的新信息（决策记录 204、205）：有效抽牌、事件选项里展示过的牌型与换回的遗物、休息前确定的回血、会员卡折后价，
     # 各走清零的映射；False 时不建这些层，网络与原来完全相同
@@ -100,12 +99,13 @@ class ModelConfig:
     # 打开后旧检查点照常载入、上线时输出不变。格式 28 及以前的帧这几列补 0
     obs_v29: bool = False
     fh_detach: bool = False     # 为真时读数头读 z 的 detach 副本（辅助损失不传回主干）
+    strategic_path_length: int = 32
 
 
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
 ORC_SLOTS, ORC_SUBS = 12 * 4, 32
 
-# 整局预生成内容记录的位置编码数：第几幕之后（3）× 类别（5）× 本类里的先后（8）× 是否弱池位（2），见 features.fut_code
+# 历史检查点的预生成内容位置嵌入宽度。
 FUT_CODES = 3 * 5 * 8 * 2
 RCY_C, RCY_S = 6, 4      # 回灌特征：每个候选 6 维、每一步 4 维（PolicyValueNet._recycle）
 V29_TF, V29_KINDS, V29_CF = 8, 16, 6     # 格式 29：记录新列 8 项（按记录类型 0–15 分块）、候选新列 6 项（战斗内外两块）
@@ -169,12 +169,6 @@ class PolicyValueNet(nn.Module):
         self.feat_x = nn.Linear(4, d, bias=False)
         self.cand_feat_x = nn.Linear(4, d, bias=False)
         nn.init.zeros_(self.feat_x.weight); nn.init.zeros_(self.cand_feat_x.weight)
-        # 内容先验（content.py）：每个词表 ID 一行固定的静态属性特征，经清零初始化的线性映射加到记录的 ID 和附加 ID 上
-        names, table = content_table(cfg.vocab_size, enchant=cfg.content_enchant, upgrade=cfg.content_upgrade)
-        self.content_names = tuple(names)       # 特征名：随检查点保存（content_names），换游戏版本时按名字对齐 content_proj 的列（content.remap_columns）
-        self.register_buffer("content_table", torch.from_numpy(table), persistent=False)
-        self.content_proj = nn.Linear(len(names), d, bias=False)
-        nn.init.zeros_(self.content_proj.weight)
         # 观测格式版本 10：生物记录的特征 16–19（回合结束预演：被动预计伤害、剩余生命加格挡、本回合最多还能打多少、能否杀掉；
         # 玩家为预计格挡与预计掉血）用单独的清零线性映射，不和卡牌、全局共用 feat_x
         self.feat_c = nn.Linear(4, d, bias=False)
@@ -323,6 +317,7 @@ class PolicyValueNet(nn.Module):
         if cfg.macro_attend:
             self.kind_x = nn.Embedding(4, d)
             nn.init.normal_(self.kind_x.weight, std=0.02)
+        self.register_buffer("path_positions", relative_position_weights(cfg.strategic_path_length, d), persistent=False)
         _features.ATTEND = cfg.macro_attend
         # 学习端提速（2026-10-27，决策记录 144；离线测速见 tools/learner_bench.py、决策记录 141）：fast=True 时注意力改为“打包变长”
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
@@ -352,11 +347,8 @@ class PolicyValueNet(nn.Module):
         tf, tf14 = _split_v14(tf, kind)
         tf, tf13 = _split_v13(tf, kind)
         tf, tf_new = _split_v11(tf, kind)
-        content = self._content()
-        # 按 ID 取行用 F.embedding：反向时按 ID 排序累加，不像下标取值那样在打击、防御这类高频 ID 上抢原子加（显卡上学习曾因此慢了六成）
         e = (self.id_emb(ids.clamp(0, vs - 1)) + self.aux_emb(aux.clamp(0, vs - 1)) + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1))
-             + self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)) + self.feat(tf[:, :16]) + self._feat_tail(tf, kind)
-             + (F.embedding(ids.clamp(0, vs - 1), content) + F.embedding(aux.clamp(0, vs - 1), content)).to(tf.dtype))     # [S, d]
+             + self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)) + self.feat(tf[:, :16]) + self._feat_tail(tf, kind))
         # 版本 11 的新特征走单独的清零映射；战斗计数记录（类型 15）只用它和类型嵌入（升级时那一行清零），上线时输出与版本 10 相同
         v11 = self.feat_v11(tf_new).to(e.dtype)
         e = torch.where((kind == COMBAT_STAT)[:, None], v11 + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1)).to(e.dtype), e + v11)
@@ -498,18 +490,6 @@ class PolicyValueNet(nn.Module):
         cr = (kind == 2)[:, None].to(x.dtype)       # TokenKind.CREATURE
         return self.feat_x(x * (1 - cr)) + self.feat_c(x * cr)
 
-    def _content(self) -> torch.Tensor:
-        """内容先验映射后的整张表 [词表, d]：先映射整张表再按 ID 取，比逐记录映射省。不求梯度时（采集、评测的推理）按权重缓存，
-        权重没变就不重算（load_state 原地拷贝会让 _version 变化）。"""
-        w = self.content_proj.weight
-        if torch.is_grad_enabled():
-            return self.content_proj(self.content_table.to(w.dtype))
-        key = (w.data_ptr(), w._version, w.dtype, w.device)
-        if getattr(self, "_content_key", None) != key:
-            self._content_cache = self.content_proj(self.content_table.to(w.dtype))
-            self._content_key = key
-        return self._content_cache
-
     def deck_score(self, b: dict) -> torch.Tensor:
         """牌组打分的对数几率（sigmoid 后为 0–1 的 Boss 成绩预测）；b 应由 deck_view 的局面组成。"""
         return self.phi_mlp(self._encode(b)[2]).squeeze(-1)
@@ -542,6 +522,7 @@ class PolicyValueNet(nn.Module):
         ci = b["cand_ints"]
         ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
         act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
+        act = add_candidate_paths(act, b.get("path_rows"), b.get("path_types"), self.id_emb, self.path_positions)
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])
         if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
@@ -670,6 +651,7 @@ class PolicyValueNet(nn.Module):
         ci = b["cand_ints"]
         ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
         act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
+        act = add_candidate_paths(act, b.get("path_rows"), b.get("path_types"), self.id_emb, self.path_positions)
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])
         if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
@@ -796,7 +778,7 @@ def _split(f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torc
 
 # 新增的头 → 旧检查点没有它时从哪个头复制（None 为保持随机初始化）
 _NEW_HEADS = {"rcy_": None, "feat_v29.": None, "cand_v29.": None, "phi_mlp.": None, "cand_mlp_m.": "cand_mlp.", "value_mlp_m.": "value_mlp.", "boss_emb.": None, "move_in.": None, "move_out.": None,
-              "feat_x.": None, "cand_feat_x.": None, "content_proj.": None, "feat_c.": None, "pool_n": None,
+              "feat_x.": None, "cand_feat_x.": None, "feat_c.": None, "pool_n": None,
               "priv_enc.": None, "priv_roll.": None, "feat_v11.": None,
               "feat_v13.": None, "bind_pw_in.": None, "bind_pw_out.": None, "bind_pool_in.": None, "bind_pool_out.": None,
               "boss2_emb.": None, "feat_v14.": None, "hist_lin.": None, "hist_n_emb.": None, "hist_e_emb.": None,
@@ -885,46 +867,10 @@ def held_potion_ids(o) -> np.ndarray:
     return out
 
 
-_REMAP_SEEN: set = set()
-
-
-def checkpoint_content_names(net: nn.Module, w, content_names=None) -> tuple[str, ...] | None:
-    """检查点里 content_proj 各列的特征名：检查点记着就用它；没记、列数又和现在不同时，在旧版内容目录里按列数算回来
-    （content.legacy_content_names）；列数相同且没记时当作同一套特征（同一个内容目录练出来的），返回 None 表示不用对齐。"""
-    new = getattr(net, "content_names", None)
-    if new is None or w is None:
-        return None
-    if content_names is not None:
-        return tuple(content_names)
-    if w.shape[1] == len(new):
-        return None
-    cfg = getattr(net, "cfg", None)
-    return legacy_content_names(w.shape[1], cfg.vocab_size, cfg.content_enchant, cfg.content_upgrade) if cfg is not None else None
-
-
 def load_state(net: nn.Module, state: dict, content_names=None) -> None:
-    """加载权重；只允许缺后来新增的头（_NEW_HEADS），局外决策的头从战斗的头复制，其余必须一一对应。
-    content_names：检查点里内容先验的特征名（checkpoint 的 content_names）；换了游戏版本时按名字对齐 content_proj 的列，没给时按列数推断。"""
+    """加载权重。旧检查点的内容先验参数不属于当前实体编码。"""
     state = dict(state)
-    w, cur = state.get("content_proj.weight"), net.state_dict().get("content_proj.weight")
-    old_names = checkpoint_content_names(net, w, content_names)
-    if old_names is not None and w is not None and cur is not None and w.shape[0] == cur.shape[0] and old_names != net.content_names:
-        # 换了内容目录（游戏版本）：按特征名把列搬到新位置，新特征为 0（v0.113.0 升级时加；旧办法只在末尾补 0，列会整体错位）
-        state["content_proj.weight"], hit = remap_columns(w, old_names, net.content_names)
-        key = (len(old_names), len(net.content_names))
-        if key not in _REMAP_SEEN:
-            _REMAP_SEEN.add(key)
-            print(f"内容先验按特征名对齐：{len(old_names)} 列 → {len(net.content_names)} 列，对上 {hit} 列，新特征 {len(net.content_names) - hit} 列补 0，"
-                  f"旧版独有 {len(old_names) - hit} 列丢掉", flush=True)
-    # 内容先验在末尾追加了特征列（附魔效果表，决策记录 180）：旧检查点的映射权重列数少，新列补 0，上线时输出不变
-    # （推断不出旧特征名时的退路；能推断时上面已经按名字对齐，这里列数已相同）
-    elif w is not None and cur is not None and w.shape[1] < cur.shape[1] and w.shape[0] == cur.shape[0]:
-        if w.shape[1] != cur.shape[1]:
-            print(f"注意：内容先验 {w.shape[1]} 列 → {cur.shape[1]} 列，推断不出检查点的特征名，按旧办法在末尾补 0（列可能错位）", flush=True)
-        state["content_proj.weight"] = torch.cat([w, w.new_zeros(w.shape[0], cur.shape[1] - w.shape[1])], 1)
-    # 反过来（关掉后来追加的列，如 content_upgrade）：新列都排在最后，截掉即可
-    elif w is not None and cur is not None and w.shape[1] > cur.shape[1] and w.shape[0] == cur.shape[0]:
-        state["content_proj.weight"] = w[:, :cur.shape[1]]
+    state.pop("content_proj.weight", None)
     # 关掉整局预生成内容（决策记录 259）后载入打开时练出的检查点：这几层只进价值头，网络没有它们时直接丢掉，其余参数照常载入
     if not any(k.startswith("fut_") for k in net.state_dict()):
         state = {k: v for k, v in state.items() if not k.startswith("fut_")}

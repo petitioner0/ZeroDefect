@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MegaCrit.Sts2.Core.Map;
 
 namespace Sts2Headless;
 
@@ -8,11 +9,14 @@ namespace Sts2Headless;
 ///   {"op":"reset","mode":"run","character":"IRONCLAD","ascension":10,"seed":"S1"}
 ///   {"op":"reset","mode":"combat","spec":{...CombatSpec...}}
 ///   {"op":"step","action":3}
+///   {"op":"step_map_node","node_id":65538}  只执行当前地图决策的下一真实节点
+/// 整局 reset 带 "map_moves_only":true 时，地图决策只提供路线，药水仍可按房间规则使用。
 ///   {"op":"reseed","seed":7}  确定化：换掉以后要用的随机数、重洗抽牌堆（搜索用），返回当前决策的观测
 ///   {"op":"resolve","hp":40,"potions":["POTION.X"]}  跳过稳赢的战斗（reports/跳过稳赢战斗方案.md）：整局里战斗的顶层出牌决策时杀光敌人、走正常胜利流程，战后设血量、去药水
 ///   {"op":"branch","salt":7}  局外分枝的公平重设（Branch.Apply，决策记录 258）：换掉玩家看不到的整个未来（卡牌奖励、商店、遭遇、事件、后几幕），
 ///                             看得到的不变；返回当前决策的观测。reset 也可带 "branch"（在 replay 之后做），再带 "first" 就接着走那一步
 ///   {"op":"vocab"}            返回词表（UTF-8 文本，每行一个键）
+///   {"op":"entity_vocabulary"} 返回词表和别名（UTF-8 JSON）
 ///   {"op":"player"}           返回当前玩家快照与幕（UTF-8 JSON，牌组前瞻用）
 ///   {"op":"state"}            返回规范化的战斗状态与候选（UTF-8 JSON，只读；与 Rust 引擎对拍用，见 StateProbe）
 ///   {"op":"runinfo"}          返回各幕房间清单、当前幕地图与玩家概况（UTF-8 JSON，只读；整局随机数对拍用）
@@ -25,13 +29,12 @@ namespace Sts2Headless;
 ///   reseed（单独的请求或 reset / restore 里的）可带 "keep_top":true：已知的抽牌堆顶（被效果放到顶部、玩家知道位置的牌）不洗
 ///   {"op":"close"}
 /// reset / step 返回观测帧（Observation.Serialize）；"labels":true 时附带候选文字；整局 reset 带 "snapshots":true 时，
-/// 选路线和战斗开始的观测帧附带玩家快照与战斗信息（Snapshot.Extra）；整局 reset 带 "route_summary":true 时，地图决策加路线摘要记录（Observation.RouteSummary）。
-/// reset 带 "privileged":true 时输出特权特征（抽牌顺序、预抽的遭遇、怪物下一次抽签的推演，只给价值网络；不带时一律为 0，见 Observation.Privileged）。
-/// 整局 reset 同时带 "privileged":true 与 "future_content":true 时，战斗之外的帧另有整局预生成内容的记录（类型 17，只给价值网络，见 Observation.EmitFuture）。
-/// 整局 reset 同时带 "privileged":true 与 "oracle":true 时，战斗之外的帧另有预知记录（类型 20：近期卡牌奖励、药水、遗物袋、问号房的推算结果，只给价值网络，见 ObservationOracle.cs）。
+/// 选路线和战斗开始的观测帧附带诊断用的玩家快照与战斗信息（Snapshot.Extra）。
+/// route_summary、privileged、future_content 和 oracle 仅供显式请求的历史诊断格式使用。
 /// reset 带 "loop_cut":true 时开局面重复截断（RunSession.LoopCut：同一回合里同一局面第 4 次出现、敌人没有明显掉血时只给“结束回合”）。
 /// reset 带 "stall_turns":N 时开跨回合无进展判输（RunSession.StallTurns：连续 N 个玩家回合活着的敌人生命合计没有创新低、也没有敌人死亡，这场战斗判输；第二版见 RunSession.Stalled）。
-/// reset 带 "obs_format":19–23 时按这个观测格式编码（不带时按角色查表：储君 20、静默猎手 23（2026-11-10 前为 21）、铁甲战士与亡灵契约师 22、其余角色 19，见 Observation.FormatFor）。
+/// reset 默认输出公开观测格式 32。格式 31 可用 map_path_max_length 设置枚举路径长度上限。
+/// 显式指定 19–30 可输出历史帧。
 /// 无负面遗物（engine/catalog/no_downside_relics.txt）在奖励界面与宝箱里由引擎自动拿；reset 带 "auto_relics":false 时关闭（RewardsFlow.AutoRelics）。
 /// 整局 reset 带 "auto_gold":false 时，金币奖励不再自动领，作为奖励界面的“领奖励”候选交给策略（RewardsFlow.AutoGold，不带时照旧自动领）。
 /// 出错时返回 int32 -1 帧头 + UTF-8 错误信息，进程保持可用。
@@ -50,6 +53,7 @@ public static class Server
         Decision? decision = null;
         bool labels = false, snapshots = false, inCombat = false;
         string? line;
+        bool profile = System.Environment.GetEnvironmentVariable("STS2_TIMING") != null;
         var timing = new Dictionary<string, (double ms, int n)>();
         string? lastReset = null;               // 这一局的 reset 请求原文（现场记录用）
         var tape = new List<object>();          // reset 之后走过的动作
@@ -61,7 +65,13 @@ public static class Server
             what["reset"] = lastReset; what["actions"] = tape;
             Console.Error.WriteLine($"[{tag}] " + JsonSerializer.Serialize(what, DetailJson));
         }
-        void Time(string k, System.Diagnostics.Stopwatch sw) { var (t, n) = timing.GetValueOrDefault(k); timing[k] = (t + sw.Elapsed.TotalMilliseconds, n + 1); sw.Restart(); }
+        void Time(string k, System.Diagnostics.Stopwatch? sw)
+        {
+            if (sw == null) return;
+            var (t, n) = timing.GetValueOrDefault(k);
+            timing[k] = (t + sw.Elapsed.TotalMilliseconds, n + 1);
+            sw.Restart();
+        }
         // reset 与 restore 共用的后半段：replay、branch、reseed、first。record 为真时（restore）把它们记进现场记录的动作带，
         // 这样 reset 原文 + 动作带照样能复现恢复之后的局面（reset 的这几项本来就在 reset 原文里）
         void Tail(JsonElement req, RunSession run, bool record)
@@ -129,6 +139,7 @@ public static class Server
             CloneSlots.Put(slot, snap);
             return System.Text.Encoding.UTF8.GetBytes($"{{\"slot\":{slot},\"objects\":{snap.Objects},\"ms\":{snap.CaptureMs:F3}}}");
         }
+        Span<byte> frameLength = stackalloc byte[4];
         while ((line = reader.ReadLine()) != null)
         {
             if (line.Length == 0) continue;
@@ -142,6 +153,10 @@ public static class Server
                 if (op == "vocab")
                 {
                     reply = System.Text.Encoding.UTF8.GetBytes(string.Join("\n", Vocab.AllKeys));
+                }
+                else if (op == "entity_vocabulary")
+                {
+                    reply = JsonSerializer.SerializeToUtf8Bytes(new { keys = Vocab.AllKeys, aliases = Vocab.AliasIds });
                 }
                 else if (op == "state")
                 {
@@ -189,7 +204,7 @@ public static class Server
                 }
                 else
                 {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var sw = profile ? System.Diagnostics.Stopwatch.StartNew() : null;
                     if (op == "reset")
                     {
                         lastReset = line; tape.Clear(); detailLogged = false; GodotShim.LastErrorFull = "";   // 报错全文只留这一局的
@@ -199,13 +214,19 @@ public static class Server
                         string mode = req.TryGetProperty("mode", out var m) ? m.GetString()! : "run";
                         snapshots = mode != "combat" && req.TryGetProperty("snapshots", out var sn) && sn.GetBoolean();
                         inCombat = false;
-                        Observation.RouteSummary = mode != "combat" && req.TryGetProperty("route_summary", out var rsum) && rsum.GetBoolean();
+                        Observation.FormatOverride = req.TryGetProperty("obs_format", out var ofm) ? ofm.GetInt32() : null;
+                        if (Observation.FormatOverride is int fmt && (fmt < Observation.LegacyFormatMin || fmt > Observation.FormatVersion))
+                            throw new ArgumentException($"不支持的观测格式 {fmt}");
+                        bool legacy = !Observation.UsesPublicFormat;
+                        int mapPathMaxLength = req.TryGetProperty("map_path_max_length", out var mpl)
+                            ? mpl.GetInt32() : MapPaths.DefaultMaxLength;
+                        if (mapPathMaxLength < 1) throw new ArgumentException("map_path_max_length 必须大于 0");
+                        bool mapMovesOnly = req.TryGetProperty("map_moves_only", out var mmo) && mmo.GetBoolean();
+                        Observation.RouteSummary = legacy && mode != "combat" && req.TryGetProperty("route_summary", out var rsum) && rsum.GetBoolean();
                         RewardsFlow.AutoGold = !(req.TryGetProperty("auto_gold", out var ag) && ag.ValueKind == JsonValueKind.False);
-                        Observation.Privileged = req.TryGetProperty("privileged", out var pv) && pv.ValueKind == JsonValueKind.True;
-                        Observation.FutureContent = req.TryGetProperty("future_content", out var fc) && fc.ValueKind == JsonValueKind.True;   // 整局预生成内容，只在 privileged 时有效（决策记录 259）
-                        Observation.Oracle = req.TryGetProperty("oracle", out var orc) && orc.ValueKind == JsonValueKind.True;   // 预知记录（类型 20），只在 privileged 时有效（决策记录 280）
-                        // 观测格式：不带时按角色查表（储君 20，静默猎手 23，铁甲战士 28，亡灵契约师 22，Fool 27，其余 19，见 Observation.FormatFor）；带 "obs_format" 时以它为准（核对用）
-                        Observation.FormatOverride = req.TryGetProperty("obs_format", out var ofm) && ofm.ValueKind == JsonValueKind.Number ? ofm.GetInt32() : null;
+                        Observation.Privileged = legacy && req.TryGetProperty("privileged", out var pv) && pv.ValueKind == JsonValueKind.True;
+                        Observation.FutureContent = legacy && req.TryGetProperty("future_content", out var fc) && fc.ValueKind == JsonValueKind.True;
+                        Observation.Oracle = legacy && req.TryGetProperty("oracle", out var orc) && orc.ValueKind == JsonValueKind.True;
                         // 局面重复截断（RunSession.LoopCut）：同一局面第 4 次出现、敌人没有明显掉血时只给结束回合
                         RunSession.LoopCut = req.TryGetProperty("loop_cut", out var lcut) && lcut.ValueKind == JsonValueKind.True;
                         // 跨回合无进展判输（RunSession.StallTurns）：连续这么多个玩家回合敌人生命合计没有创新低（也没有敌人死亡）就判这场战斗输
@@ -232,6 +253,8 @@ public static class Server
                             : actStart != null
                                 ? RunSession.StartFromAct(req.GetProperty("character").GetString()!, req.GetProperty("ascension").GetInt32(), req.GetProperty("seed").GetString()!, actStart)
                                 : RunSession.Start(req.GetProperty("character").GetString()!, req.GetProperty("ascension").GetInt32(), req.GetProperty("seed").GetString()!);
+                        run.MapPathMaxLength = mapPathMaxLength;
+                        run.MapMovesOnly = mapMovesOnly;
                         Time("reset", sw);
                         Tail(req, run, record: false);
                         Time("replay", sw);
@@ -246,10 +269,19 @@ public static class Server
                         Tail(req, run!, record: true);
                         Time("replay", sw);
                     }
-                    else if (op == "step")
+                    else if (op is "step" or "step_map_node")
                     {
                         if (run == null || decision == null) throw new InvalidOperationException("尚未 reset");
-                        int a = req.GetProperty("action").GetInt32();
+                        int a;
+                        if (op == "step_map_node")
+                        {
+                            if (decision.Kind != DecisionKind.Map) throw new InvalidOperationException("当前不是地图决策");
+                            int nodeId = req.GetProperty("node_id").GetInt32();
+                            a = decision.Choices.FindIndex(choice => choice.Kind == ActionKind.MapMove &&
+                                choice.A is MapPoint point && MapPaths.NodeId(point) == nodeId);
+                            if (a < 0) throw new ArgumentException($"当前地图无法进入节点 {nodeId}");
+                        }
+                        else a = req.GetProperty("action").GetInt32();
                         if (a < 0 || a >= decision.Choices.Count) throw new ArgumentOutOfRangeException("action", $"共 {decision.Choices.Count} 个候选，收到 {a}");
                         tape.Add(a);
                         run.Choose(decision, a);
@@ -285,6 +317,7 @@ public static class Server
                         Time("branch", sw);
                     }
                     else throw new ArgumentException("未知操作 " + op);
+                    decision = null;   // 新决策生成失败时，上一个决策的动作已失效。
                     decision = run!.GetDecision();
                     // 只有一个候选的决策由引擎自己走过（局面复制方案 C2，请求带 "auto_single":true 时）：不编码、不回 Python，
                     // 走了几步写进帧尾附加信息的 "auto_steps"，也记进现场动作带（照样能复现）。不带时与原来完全相同
@@ -299,6 +332,7 @@ public static class Server
                         {
                             tape.Add(0);
                             run.Choose(decision, 0);
+                            decision = null;
                             decision = run.GetDecision();
                             autoSteps++;
                         }
@@ -313,8 +347,9 @@ public static class Server
                     var obs = Observation.Build(run, decision, labels);
                     if (snapshots) obs.Extra = Snapshot.Extra(decision, ref inCombat);
                     if (autoSingle) obs.Extra = obs.Extra is { Length: > 1 } ex ? $"{{\"auto_steps\":{autoSteps}," + ex[1..] : $"{{\"auto_steps\":{autoSteps}}}";
-                    reply = obs.Serialize();
                     Time(decision.Kind == DecisionKind.Map ? "encode_map" : "encode", sw);
+                    reply = obs.Serialize();
+                    Time("serialize", sw);
                     if (req.TryGetProperty("snapshot", out var snapSlot) && snapSlot.ValueKind == JsonValueKind.Number)
                     {
                         SnapshotReply(snapSlot.GetInt32());
@@ -331,11 +366,14 @@ public static class Server
                 BitConverter.TryWriteBytes(reply, -1);
                 msg.CopyTo(reply, 4);
             }
-            stdout.Write(BitConverter.GetBytes(reply.Length));
+            var pipeWatch = profile ? System.Diagnostics.Stopwatch.StartNew() : null;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(frameLength, reply.Length);
+            stdout.Write(frameLength);
             stdout.Write(reply);
             stdout.Flush();
+            Time("pipe_write", pipeWatch);
         }
-        if (System.Environment.GetEnvironmentVariable("STS2_TIMING") != null)
+        if (profile)
             foreach (var (k, (t, n)) in timing) Console.Error.WriteLine($"[timing] {k,-9} {n,7} 次  平均 {t / Math.Max(1, n):F3} ms  共 {t / 1000:F1} s");
     }
 

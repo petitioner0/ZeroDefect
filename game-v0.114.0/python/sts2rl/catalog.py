@@ -16,7 +16,7 @@ class Catalog:
         path = catalog_path(version)
         doc = json.loads(path.read_text(encoding="utf-8"))
         self.version = doc["game_version"]
-        self.vocab_size = doc["vocab_size"]
+        self.vocab_size = len(self.vocab) if version == GAME_VERSION else doc["vocab_size"]
         self.entities = {e["key"]: e for e in doc["entities"]}
 
     def of(self, category: str) -> list[dict]:
@@ -24,7 +24,7 @@ class Catalog:
 
     @cached_property
     def vocab(self) -> list[str]:
-        return (REPO / "engine" / "catalog" / "vocab.txt").read_text(encoding="utf-8").split("\n")
+        return (REPO / "engine" / "catalog" / "vocab.txt").read_text(encoding="utf-8").splitlines()
 
     def card_pool(self, pool: str, rarities: tuple[str, ...]) -> list[str]:
         return sorted(e["key"].split(".", 1)[1] for e in self.of("CARD") if e.get("pool") == pool and e.get("rarity") in rarities)

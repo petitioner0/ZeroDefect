@@ -28,8 +28,7 @@ public enum Zone { None = 0, Ally = 1, Enemy = 2, Hand = 3, Draw = 4, Discard = 
     DrawTop1 = 16, DrawTop2 = 17, DrawTop3 = 18 }
 
 /// <summary>
-/// 观测编码：当前局面 + 候选列表 → 定长数组。格式说明见 观测格式.md，改动布局时同时改 FormatVersion 和文档。
-/// 公开观测不含隐藏信息：抽牌堆按卡牌 ID 排序输出，真实顺序只出现在“特权特征”里（仅供训练期的价值网络使用）。
+/// 观测编码：当前局面与候选列表。公开口径由 PublicObservation.cs 定义，历史诊断帧使用原编码。
 /// </summary>
 public sealed partial class Observation
 {
@@ -59,6 +58,8 @@ public sealed partial class Observation
     public readonly List<int> CI = new(16 * CandInts);
     public readonly List<float> CF = new(16 * 14);
     public readonly List<string> Labels = new();
+    MapPathPlan? _mapPlan;
+    (int BossNodeId, int FreeTravelUses)? _mapTravel;
     /// <summary>附加信息（JSON 文本，见 Snapshot.Extra）：有就在文字之后再写一段 int32 字节数 + 内容，没有就不写，旧的读取端照常工作。</summary>
     public string? Extra;
     public int NumTokens => TI.Count / TokInts;
@@ -87,17 +88,22 @@ public sealed partial class Observation
 
     void Encode(RunSession run, Decision d, bool labels)
     {
+        int format = FormatOverride ?? FormatVersion;
+        if (format >= FirstPublicFormat)
+        {
+            EncodePublic(run, d, labels);
+            return;
+        }
         // 本次 Encode 的记忆化（Memo.cs）：开头启用、结尾清空，不跨帧
         MemoBegin();
-        try { EncodeBody(run, d, labels); }
+        try { EncodeLegacy(run, d, labels, format); }
         finally { MemoEnd(); }
     }
 
-    void EncodeBody(RunSession run, Decision d, bool labels)
+    void EncodeLegacy(RunSession run, Decision d, bool labels, int fmt)
     {
         var s = RunSession.State;
         var me = s.Players[0];
-        int fmt = FormatOverride ?? FormatFor(me.Character);
         V20 = fmt >= 20; V21 = fmt >= 21; V22 = fmt is 22 or 28 or 29; V23 = fmt is 23 or 24 or 25 or 26 or 27 or 28 or 29; V24 = fmt is 24 or 25 or 26 or 27 or 28 or 29; V25 = fmt is 25 or 26 or 27 or 28 or 29; V26 = fmt is 26 or 27 or 28 or 29; V27 = fmt is 27 or 28 or 29;
         V29 = fmt >= 29;    // 格式 29（Format.cs FormatAll）：格式 28 的全部内容加本次修正
         F113 = fmt is 25 or 26 or 27 or 28 or 29 || (fmt != 24 && !NoFix113);     // v0.113.0 的观测修正：格式 24 冻结，其余都打开（见 Format.cs）     // 格式 23 由 21 分出，不含 22；格式 24 含 23，格式 25 含 24（见 Format.cs）
@@ -259,9 +265,12 @@ public sealed partial class Observation
         int idx = NumTokens;
         TI.Add((int)kind); TI.Add(id); TI.Add((int)zone); TI.Add(owner); TI.Add(aux);
         TF.AddRange(_f);
-        if (V27) TF.AddRange(_x);       // 格式 27：每条记录 22 项特征
-        if (V29) TF.AddRange(_y);       // 格式 29：每条记录 30 项特征
-        if (Privileged) TP.AddRange(_p); else for (int i = 0; i < TokPriv; i++) TP.Add(0f);
+        if (V27 || _public) TF.AddRange(_x);
+        if (V29 || _public) TF.AddRange(_y);
+        if (!_public)
+        {
+            if (Privileged) TP.AddRange(_p); else for (int i = 0; i < TokPriv; i++) TP.Add(0f);
+        }
         if (key != null) _index[key] = idx;
         return idx;
     }
@@ -302,15 +311,17 @@ public sealed partial class Observation
     // ---------------------------------------------------------------- 序列化
 
     /// <summary>
-    /// 二进制帧：int32 头部[16]，int32 记录整数[n×5]，float32 记录特征[n×16]，float32 特权特征[n×2]，
-    /// int32 候选整数[m×5]，float32 候选特征[m×4]，int32 标签字节数 + UTF-8 JSON 标签数组（可为 0）。全部小端。
+    /// 格式 32 在地图候选之后、标签之前写入最终 Boss 节点 ID 和当前飞靴次数。
+    /// 格式 31 使用同一位置存储完整路径。
     /// </summary>
     public byte[] Serialize()
     {
         byte[] labelBytes = Labels.Count > 0 ? System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(Labels)) : Array.Empty<byte>();
         byte[]? extraBytes = Extra != null ? System.Text.Encoding.UTF8.GetBytes(Extra) : null;
-        int size = 4 * (HeaderInts + TI.Count + TF.Count + TP.Count + CI.Count + CF.Count + 1) + labelBytes.Length + (extraBytes != null ? 4 + extraBytes.Length : 0);
-        var buf = new byte[size];
+        int pathInts = _mapTravel.HasValue ? 2 :
+            _mapPlan == null ? 0 : 5 + _mapPlan.Paths.Sum(path => 1 + 2 * path.NodeTypeIds.Length);
+        int size = 4 * (HeaderInts + TI.Count + TF.Count + TP.Count + CI.Count + CF.Count + pathInts + 1) + labelBytes.Length + (extraBytes != null ? 4 + extraBytes.Length : 0);
+        var buf = GC.AllocateUninitializedArray<byte>(size);
         int off = 0;
         void Copy<T>(ReadOnlySpan<T> xs) where T : unmanaged
         {
@@ -324,6 +335,19 @@ public sealed partial class Observation
         Copy<float>(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(TP));
         Copy<int>(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(CI));
         Copy<float>(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(CF));
+        if (_mapPlan is { } plan)
+        {
+            Copy<int>([plan.MaxLength, plan.RawCount, plan.Paths.Count, plan.ElapsedMicroseconds, plan.FreeTravelUses]);
+            Span<int> pathLength = stackalloc int[1];
+            foreach (var path in plan.Paths)
+            {
+                pathLength[0] = path.NodeTypeIds.Length;
+                Copy<int>(pathLength);
+                Copy<int>(path.NodeTypeIds);
+                Copy<int>(path.RepresentativeNodeIds);
+            }
+        }
+        if (_mapTravel is { } travel) Copy<int>([travel.BossNodeId, travel.FreeTravelUses]);
         Copy<int>(stackalloc int[] { labelBytes.Length });
         labelBytes.CopyTo(buf, off);
         off += labelBytes.Length;

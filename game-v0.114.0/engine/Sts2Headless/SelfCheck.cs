@@ -19,10 +19,44 @@ public static class SelfCheck
     /// <summary>引擎代码里直接写的词表键（不经 ModelDb 的），新版词表里应该都有。</summary>
     static readonly string[] CodeKeys = { "STAT:STARS", "CARDMOD:REPLAY", "CARDMOD:COST_NEXT_TURN", "CARDMOD:COST_AFTER_PLAY", "CARDMOD:COPY", "CARDMOD:RETURN_NEXT_TURN", "CARDMOD:BRIDGE_POOL", Vocab.ShopRemoval };
 
+    static void CheckMapPaths()
+    {
+        MapPathNode[] points = [
+            new(0, 1, 0, [1, 2], []),
+            new(1, 10, 1, [4, 9, 5, 3], []),
+            new(2, 10, 1, [3], [5]),
+            new(3, 20, 2, [6], []), new(4, 20, 2, [6], []), new(5, 21, 2, [6], []),
+            new(6, 30, 3, [7], []), new(7, 40, 4, [], []), new(9, 20, 2, [], []),
+        ];
+        var nodes = points.ToDictionary(point => point.Id);
+        int[][] types = [[10, 20, 30, 40], [10, 21, 30, 40], [10, 20, 30, 40]];
+        int[][] reps = [[1, 3, 6, 7], [1, 5, 6, 7], [2, 3, 6, 7]];
+        foreach (int[] next in new[] { new[] { 2, 1 }, new[] { 1, 2 } })
+        {
+            var plan = MapPaths.Enumerate(nodes, 0, next, 7, 0, 4);
+            if (plan.RawCount != 4 || plan.Paths.Count != reps.Length || plan.Paths.Where((path, i) =>
+                !path.RepresentativeNodeIds.SequenceEqual(reps[i]) || !path.NodeTypeIds.SequenceEqual(types[i])).Any())
+                throw new InvalidOperationException("分叉、汇合、死路、位置或候选顺序错误");
+        }
+
+        nodes[0] = nodes[0] with { Children = [1], FreeTravelChildren = [2] };
+        var oneUse = MapPaths.Enumerate(nodes, 0, [1, 2], 7, 1, 4);
+        var twoUses = MapPaths.Enumerate(nodes, 0, [1, 2], 7, 2, 4);
+        if (oneUse.RawCount != 4 || oneUse.Paths.Count != 3 || twoUses.RawCount != 5 || twoUses.Paths.Count != 4)
+            throw new InvalidOperationException("飞靴次数未沿路径扣减");
+
+        try { MapPaths.Enumerate(nodes, 0, [1], 7, 0, 3); }
+        catch (InvalidOperationException e) when (e.Message.Contains("map_path_max_length=3")) { return; }
+        throw new InvalidOperationException("超长的完整路径必须显式报错");
+    }
+
     public static int Run(int runs, bool all)
     {
         int problems = 0;
         void Line(string s) => Console.WriteLine(s);
+
+        try { CheckMapPaths(); Line("地图路径：精确枚举、等价压缩、顺序、长度上限和飞靴次数通过"); }
+        catch (Exception e) { problems++; Line($"缺  地图路径：{e.GetBaseException().Message}"); }
 
         // 1. 静态初始化：反射字段都在静态初始化里登记（GameCompat）
         var types = typeof(SelfCheck).Assembly.GetTypes().Where(t => t.Namespace == "Sts2Headless" && !t.IsGenericTypeDefinition && !t.Name.StartsWith('<')).ToList();

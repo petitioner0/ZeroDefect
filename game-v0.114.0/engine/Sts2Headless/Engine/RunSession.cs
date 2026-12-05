@@ -556,7 +556,7 @@ public sealed class RunSession : IDisposable
         }
         var d = new Decision(DecisionKind.CardSelect) { Context = $"选 {min}..{max} 张，已选 {_selected.Count}", Selected = _selected.Count };
         // 升级类选牌（牌组里选牌升级、战斗中从手牌选牌升级等）：候选的对象 B 是这张牌升级后的样子（观测格式版本 9，同游戏界面的升级预览）
-        bool upgradeAny = pc.Info?.Method is { } meth && meth.Contains("ForUpgrade");
+        bool upgradeAny = !Observation.UsesPublicFormat && pc.Info?.Method is { } meth && meth.Contains("ForUpgrade");
         for (int i = 0; i < pc.Options.Count; i++)
         {
             if (_selected.Contains(i)) continue;
@@ -997,26 +997,39 @@ public sealed class RunSession : IDisposable
         return d;
     }
 
-    static IEnumerable<MapPoint> TravelablePoints(RunState s) => RunSessionMap.Travelable(s);
+    internal int MapPathMaxLength { get; set; } = MapPaths.DefaultMaxLength;
+    internal bool MapMovesOnly { get; set; }
 
     Decision MapDecision()
     {
         var s = State;
         var cur = s.CurrentMapPoint;
-        IEnumerable<MapPoint> next = TravelablePoints(s);
-        var d = new Decision(DecisionKind.Map) { Context = $"第 {s.CurrentActIndex + 1} 幕 {(cur == null ? "起点" : $"({cur.coord.col},{cur.coord.row})")}" };
-        foreach (var p in next.OrderBy(p => p.coord.col))
+        var next = RunSessionMap.Travelable(s).OrderBy(p => p.coord.col).ToArray();
+        var plan = Observation.UsesMapPaths ? MapPaths.Plan(s, next, MapPathMaxLength) : null;
+        var d = new Decision(DecisionKind.Map)
         {
-            var dest = p;
-            d.Add(ActionKind.MapMove, $"→ ({p.coord.col},{p.coord.row}) {p.PointType}", () =>
+            Context = $"第 {s.CurrentActIndex + 1} 幕 {(cur == null ? "起点" : $"({cur.coord.col},{cur.coord.row})")}",
+            MapPlan = plan,
+        };
+        if (plan == null)
+            foreach (var point in next) AddMove(point);
+        else
+        {
+            var destinations = next.ToDictionary(MapPaths.NodeId);
+            foreach (var path in plan.Paths) AddMove(destinations[path.NextNodeId]);
+        }
+        if (d.Choices.Count == 0) return new Decision(DecisionKind.Stuck) { Context = $"地图上没有通往 Boss 的路线（房间 {s.CurrentRoom?.GetType().Name}）" };
+        if (!MapMovesOnly) AddPotionActions(d);
+        return d;
+
+        void AddMove(MapPoint dest)
+        {
+            d.Add(ActionKind.MapMove, $"→ ({dest.coord.col},{dest.coord.row}) {dest.PointType}", () =>
             {
                 var vote = new MapVote { coord = dest.coord, mapGenerationCount = RunManager.Instance.MapSelectionSynchronizer.MapGenerationCount };
                 RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new VoteForMapCoordAction(Me, s.MapLocation, vote));
-            }, a: p);
+            }, a: dest);
         }
-        if (d.Choices.Count == 0) return new Decision(DecisionKind.Stuck) { Context = $"地图上没有可去的节点（房间 {s.CurrentRoom?.GetType().Name}）" };
-        AddPotionActions(d);
-        return d;
     }
 }
 
@@ -1028,8 +1041,7 @@ public static class RunSessionMap
         var map = s.Map;
         if (s.VisitedMapCoords.Count == 0) return new[] { map.StartingMapPoint };
         MapCoord last = s.VisitedMapCoords[^1];
-        if (map.SecondBossMapPoint != null && last == map.BossMapPoint.coord) return new[] { map.SecondBossMapPoint };
-        if (last.row == map.GetRowCount() - 1) return new[] { map.BossMapPoint };
+        if (MapPaths.ForcedNext(map, last) is { } forced) return new[] { forced };
         var point = map.GetPoint(last);
         return point == null ? new[] { map.StartingMapPoint } : MapTravel.GetTravelablePointsFrom(s, point);
     }

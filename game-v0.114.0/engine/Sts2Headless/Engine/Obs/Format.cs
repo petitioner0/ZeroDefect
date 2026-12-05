@@ -23,12 +23,12 @@ namespace Sts2Headless;
 // 观测格式的版本：常量、按角色定版本、本帧的版本门控。（从 Observation.cs 拆出，见 引擎模块与游戏更新适配.md）
 public sealed partial class Observation
 {
-    public const int FormatVersion = 19;
+    public const int LegacyFormatMin = 19;
     /// <summary>
     /// 格式 20（储君，2026-11-06，储君观测调研.md）：已知的抽牌堆顶部（区域 16–18，DrawTop）、手牌星费带修正与“星 X 费”标记、X 费攻击的预览段数、
     /// 回合结束预演按能量与星两种资源取最大伤害（已知在顶部的“我无敌”算进回合结束格挡）、遗物“本回合已触发”、能力的内部数据、星的战斗统计。
     /// 只对储君输出：这一帧的版本按角色定（Encode 开头），其他角色照旧是格式 19，帧与以前逐字节相同；reset 带 "obs_format" 时以它为准（核对用）。
-    /// FormatVersion 仍是 19：实机桥接按它向策略端报版本。
+    /// 历史实机桥接基准为格式 19。
     /// </summary>
     public const int FormatRegent = 20;
     /// <summary>
@@ -129,15 +129,6 @@ public sealed partial class Observation
     /// <summary>格式 22 的荆棘反伤与凋萎（格式 23 也有）。</summary>
     static bool V22T => V22 || V23;
 
-    /// <summary>这个角色的帧用哪个观测格式（按角色查表，与 Python 的 protocol.format_for 一致）：储君 20，静默猎手 23（2026-11-10 前为 21），铁甲战士 29（2026-11-20 前为 28，2026-11-17 前为 22），亡灵契约师 28（2026-11-17 前为 22），Fool 27（2026-11-14 前为 26，再之前 25、24），其余 19。
-    /// 格式 29 六个角色都能用（reset 带 "obs_format": 29）；别的角色的默认格式等各自的训练线恢复时再定。</summary>
-    public static int FormatFor(CharacterModel? c) => c switch
-    {
-        MegaCrit.Sts2.Core.Models.Characters.Regent => FormatRegent,
-        MegaCrit.Sts2.Core.Models.Characters.Silent => FormatSilent2,
-        MegaCrit.Sts2.Core.Models.Characters.Ironclad => FormatAll,            // 2026-11-20 起 29（铁甲战士决策记录第 27 条；之前 28，再之前 22；旧格式 reset 带 "obs_format" 仍可要）
-        MegaCrit.Sts2.Core.Models.Characters.Necrobinder => FormatIron2,       // 2026-11-17 起 28（亡灵契约师决策记录第 2 条；格式 22 的帧 reset 带 "obs_format": 22 仍可要）
-        MegaCrit.Sts2.Core.Models.Characters.Fool => FormatFool4,      // 2026-11-14 起 27（格式 24、25、26 的帧 reset 带 "obs_format" 仍可要）
-        _ => FormatVersion,
-    };
+    /// <summary>六个角色使用同一公开观测格式。</summary>
+    public static int FormatFor(CharacterModel? character) => FormatVersion;
 }

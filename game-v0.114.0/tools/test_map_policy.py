@@ -1,0 +1,155 @@
+"""Verify legal prefixes, bounded lookahead, per-step masking and map gradients."""
+from dataclasses import replace
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+from sts2env import ActionKind, DecisionKind, EntityVocabulary, Obs, TokenKind
+from sts2env.protocol import CAND_FEATS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS, TOK_PRIV
+from sts2rl.entity_models import StrategicPath
+from sts2rl.map_gnn import MapTopology
+from sts2rl.map_planning import PlanningGraph
+from sts2rl.map_policy import MapPolicyConfig, MapPolicyModel, collate_map_steps
+
+
+VOCAB = EntityVocabulary(("<pad>", "<unk>", "MAPNODE:Ancient", "MAPNODE:Monster", "MAPNODE:Elite",
+                          "MAPNODE:RestSite", "MAPNODE:Boss", "CHARACTER.DEFECT"), {})
+CONFIG = MapPolicyConfig(state_hidden_size=16, state_layers=1, state_ffn_dimension=32,
+                         path_hidden_size=16, path_layers=2, path_ffn_dimension=32,
+                         gnn_hidden_size=8, policy_hidden_size=16, critic_hidden_size=16,
+                         path_max_length=6, path_batch_size=2)
+
+
+def frame(first_rows=(2, 3), current_row=1, boots=0) -> Obs:
+    points = ((0, 0, 2, ((1, 0), (1, 1))),
+              (1, 0, 3, ((2, 0), (2, 1), (2, 2))), (1, 1, 3, ((2, 1),)),
+              (2, 0, 3, ((3, 0),)), (2, 1, 3, ((3, 1),)), (2, 2, 3, ()),
+              (3, 0, 4, ((4, 0),)), (3, 1, 5, ((4, 0),)),
+              (4, 0, 6, ((5, 0),)), (5, 0, 6, ()))
+    tokens = np.array([[TokenKind.GLOBAL, 7, 0, -1, 0],
+                       *[[TokenKind.MAP_NODE, type_id, 0, -1, 0] for _, _, type_id, _ in points]], np.int32)
+    features = np.zeros((len(tokens), TOK_FEATS), np.float32)
+    for i, (layer, col, _, children) in enumerate(points, 1):
+        features[i, :6] = (layer, col, i == current_row, i in first_rows, i == current_row, len(children))
+        features[i, 6:6 + 2 * len(children)] = np.array(children).ravel()
+    candidates = np.array([[ActionKind.MAP_MOVE, i, -1, 0, 0] for i in first_rows], np.int32)
+    header = np.zeros(HEADER_INTS, np.int32)
+    header[:4] = [FORMAT_VERSION, DecisionKind.MAP, len(tokens), len(candidates)]
+    return Obs(header, tokens, features, np.zeros((len(tokens), TOK_PRIV), np.float32),
+               candidates, np.zeros((len(candidates), CAND_FEATS), np.float32),
+               map_boss_node_id=5 << 16, map_free_travel_uses=boots)
+
+
+def graph(obs: Obs) -> PlanningGraph:
+    return PlanningGraph(obs, MapTopology.from_map(obs.map), CONFIG.path_max_length)
+
+
+class MapPolicyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        torch.set_num_threads(1)
+        torch.manual_seed(27)
+        self.model = MapPolicyModel(VOCAB, CONFIG).eval()
+
+    def test_exhaustive_lookahead_merges_prefixes_rejects_dead_ends_and_reaches_final_boss(self) -> None:
+        planner = graph(frame())
+        first, second = planner.initial.choices
+        self.assertEqual((first.token, second.token), (65536, 65537))
+        self.assertEqual(first.node_type, second.node_type)
+        self.assertEqual(planner.lookahead(first, 2), ((3, 3),))
+        self.assertEqual(planner.lookahead(first, 4), ((3, 3, 4, 6), (3, 3, 5, 6)))
+        self.assertEqual(planner.lookahead(first, 6), ((3, 3, 4, 6, 6), (3, 3, 5, 6, 6)))
+        self.assertEqual(planner.lookahead(second, 6), ((3, 3, 5, 6, 6),))
+        decision = planner.advance(planner.initial, 0)
+        self.assertEqual(len(decision.choices), 1)
+        self.assertEqual(decision.choices[0].node_ids, (131072, 131073))
+        decision = planner.advance(decision, 0)
+        self.assertEqual(tuple(choice.token for choice in decision.choices), (4, 5))
+        decision = planner.advance(decision, 0)
+        decision = planner.advance(decision, 0)
+        self.assertFalse(decision.ready_to_execute)
+        decision = planner.advance(decision, 0)
+        self.assertTrue(decision.ready_to_execute)
+        self.assertEqual(decision.prefix, (3, 3, 4, 6, 6))
+
+    def test_winged_boots_are_spent_only_in_virtual_reachability(self) -> None:
+        planner = graph(frame(first_rows=(4, 5, 6), current_row=3, boots=1))
+        self.assertEqual(len(planner.initial.choices), 2)  # the extra edge to the dead end is unusable
+        extra, ordinary = planner.initial.choices
+        self.assertEqual(extra.reachable, ((131072, 0),))
+        self.assertEqual(ordinary.reachable, ((131073, 1),))
+        self.assertEqual(planner.lookahead(extra, 4), ((3, 4, 6, 6),))
+        self.assertEqual(planner.lookahead(ordinary, 4), ((3, 4, 6, 6), (3, 5, 6, 6)))
+
+    @torch.inference_mode()
+    def test_equal_logits_give_equal_first_hop_mass_and_mask_padding(self) -> None:
+        for parameter in self.model.candidate_head.parameters():
+            parameter.zero_()
+        observations = [frame(), frame((3,))]
+        decisions = [graph(obs).initial for obs in observations]
+        batch = collate_map_steps(observations, decisions, 4)
+        logits, _ = self.model.score(batch)
+        self.assertEqual(batch.steps.path_counts.tolist(), [2, 1, 1])
+        torch.testing.assert_close(logits.softmax(-1), torch.tensor([[.5, .5], [1., 0.]]))
+        self.assertTrue(torch.isneginf(logits[~batch.steps.action_mask]).all())
+
+    @torch.inference_mode()
+    def test_batched_plan_encodes_entities_once_and_reaches_boss(self) -> None:
+        obs = frame()
+        with patch.object(self.model.state_encoder, "forward", wraps=self.model.state_encoder.forward) as encoder:
+            plans = self.model.plan([obs, obs], parameter_version=0)
+            self.assertEqual(encoder.call_count, 1)
+        for plan in plans:
+            self.assertEqual(plan.path.node_type_ids[-2:], (6, 6))
+            self.assertEqual(len(plan.selections), len(plan.path.node_type_ids))
+            self.assertEqual(plan.path.next_node_id, plan.execution.decision.choices[0].token)
+            self.assertGreater(len({selection.value for selection in plan.selections}), 1)
+            self.assertTrue(all(selection.log_prob == 0 for selection in plan.selections
+                                if len(selection.decision.choices) == 1))
+
+    @torch.inference_mode()
+    def test_relative_positions_masking_and_chunking(self) -> None:
+        ids = torch.tensor([[3, 4, 5, 6, -100], [3, 5, 4, 6, 5], [3, 4, 5, 6, 2]])
+        mask = torch.tensor([[True, True, True, True, False]]).expand_as(ids)
+        encoded = self.model.path_transformer(StrategicPath(ids, mask))
+        self.assertFalse(torch.allclose(encoded[0], encoded[1]))
+        torch.testing.assert_close(encoded[0], encoded[2])
+        too_long = StrategicPath(torch.full((1, 7), 3), torch.ones(1, 7, dtype=torch.bool))
+        with self.assertRaisesRegex(ValueError, "地图策略上限 6"):
+            self.model.path_transformer(too_long)
+        obs = frame()
+        batch = collate_map_steps([obs], [graph(obs).initial], 4)
+        unchunked = MapPolicyModel(VOCAB, replace(CONFIG, path_batch_size=8)).eval()
+        unchunked.load_state_dict(self.model.state_dict())
+        torch.testing.assert_close(unchunked.score(batch), self.model.score(batch))
+
+    def test_cache_invalidation_and_training_gradients(self) -> None:
+        obs = frame()
+        batch = collate_map_steps([obs], [graph(obs).initial], 4)
+        with patch.object(self.model.gnn, "forward", wraps=self.model.gnn.forward) as gnn:
+            with torch.inference_mode():
+                for _ in range(2):
+                    self.model.plan([obs], parameter_version=4)
+                self.model.gnn.update.bias.add_(1)
+                self.model.plan([obs], parameter_version=4)
+            self.assertEqual(gnn.call_count, 2)
+            with self.assertRaisesRegex(ValueError, "rollout 拓扑缓存"):
+                self.model.score(batch, parameter_version=4)
+            logits, value = self.model.score(batch)
+            self.assertEqual(gnn.call_count, 3)
+        (-logits.log_softmax(-1)[0, 0] + value.square().mean()).backward()
+        for parameter in (self.model.state_encoder.content_embedding.weight,
+                          self.model.path_transformer.relative_position_embedding.weight,
+                          self.model.gnn.node_type_embedding.weight,
+                          self.model.candidate_head[0].weight, self.model.critic_head[0].weight):
+            self.assertTrue(torch.isfinite(parameter.grad).all())
+            self.assertGreater(parameter.grad.abs().sum().item(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

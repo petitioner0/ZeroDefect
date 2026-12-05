@@ -1,0 +1,97 @@
+[game]
+version = "v0.114.0"
+character = "DEFECT"
+ascension = 0
+mode = "standard"
+
+[models]
+strategic_path_conditioning = true
+
+[models.combat]
+hidden_size = 256
+transformer_layers = 6
+
+[models.resource]
+hidden_size = 256
+transformer_layers = 6
+
+[models.map]
+state_hidden_size = 128
+state_layers = 2
+path_hidden_size = 128
+path_layers = 4
+path_batch_size = 512
+lookahead_depth = 4
+use_gnn = true
+topology_cache_size = 128
+
+[rollout]
+envs = 4
+group_size = 16
+groups_per_iteration = 1
+infer_wait_ms = 0.25
+max_inference_batch = 64
+compact_observations = true
+
+[ppo]
+gamma_plan = 1.0
+lambda_plan = 1.0
+virtual_policy_loss_weight = 1.0
+virtual_value_loss_weight = 1.0
+environment_policy_loss_weight = 1.0
+environment_value_loss_weight = 1.0
+
+[ppo.defaults]
+gamma_env = 1.0
+lambda_env = 0.99
+learning_rate = 0.0003
+clip = 0.2
+epochs = 2
+value_loss_coefficient = 0.5
+entropy_coefficient = 0.01
+target_kl = 0.02
+
+[ppo.combat]
+minibatch_size = 128
+
+[ppo.resource]
+minibatch_size = 128
+
+[ppo.map]
+minibatch_size = 8
+
+[reward]
+alpha = 0.0
+
+[sil]
+enable = true
+loss_coefficient = 0.1
+value_loss_coefficient = 0.1
+replay_batch_size = 64
+buffer_capacity = 4096
+replay_update_ratio = 0.25
+max_sample_age = 8
+
+[schedule]
+pause_iterations_on_alpha_change = 2
+max_groups_per_iteration = 8
+
+[schedule.defaults]
+enabled = false
+metric = "value_explained_variance"
+mode = "max"
+patience = 10
+factor = 0.5
+rollout_growth = 2.0
+
+[runtime]
+device = "cpu"
+threads = 1
+bf16 = false
+seed = 175
+checkpoint_every = 1
+
+[evaluation]
+every_iterations = 5
+episodes = 8
+seed = 24113

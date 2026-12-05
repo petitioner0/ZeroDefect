@@ -2,18 +2,18 @@
 
 Slay the Spire 2 v0.114.0 is a public-beta update released on 2026-11-25. Most of it reworks the Fool: a new card (Optimism), Twin Shot in place of Rapid Shot, and about forty reworked or rebalanced Fool cards and tarot cards. It also changes how damage is resolved and previewed. This folder is the top-level system of this repository (game v0.113.1) adapted to v0.114.0, for training and evaluation on the new version.
 
-**No result of the paper comes from this folder, and no network has been trained on v0.114.0 yet.** For the paper's tables use the top level (v0.113.1) or `game-v0.111.0/`.
+**No result of the upstream paper comes from this folder.** The paper's tables and corresponding releases are documented in the [upstream repository](https://github.com/hmty-CHEN/AlphaDefect-Public/tree/51b6ccba61d181740a040be0d76874a8f72ad544).
 
 ## What this folder is
 
-The top-level `engine/`, `python/` and `tools/` of this repository, as released, plus the adaptation commits of the working repository's branch `game-v0.114.0` (2026-11-25; `02ff022c`, `b7c546d6`, `6a4ef8f0`, `db72c58a`, `a4c5481c`). Two kinds of files were left out:
+The upstream release's top-level `engine/`, `python/` and `tools/`, plus the adaptation commits of the working repository's branch `game-v0.114.0` (2026-11-25; `02ff022c`, `b7c546d6`, `6a4ef8f0`, `db72c58a`, `a4c5481c`). Two kinds of files were left out:
 
 - files that are not part of this release anyway (the livestream mod's `Entry.cs`, `python/play_live.py`);
 - `engine/Sts2SimServe/`, because [sts2-sim](https://github.com/iRyougi/sts2-sim) has not been updated to v0.114.0.
 
 The redactions of [NOTICE.md](../NOTICE.md) and the `PerfPatches.cs` stub are kept unchanged.
 
-The records are in Chinese, in [`zh/游戏更新v0.114.0/`](../zh/游戏更新v0.114.0/):
+The adaptation records are in Chinese in [the upstream v0.114.0 notes](https://github.com/hmty-CHEN/AlphaDefect-Public/tree/51b6ccba61d181740a040be0d76874a8f72ad544/zh/%E6%B8%B8%E6%88%8F%E6%9B%B4%E6%96%B0v0.114.0).
 
 | File | Content |
 |---|---|
@@ -33,22 +33,26 @@ The records are in Chinese, in [`zh/游戏更新v0.114.0/`](../zh/游戏更新v0
 
 Frame layouts and format numbers are unchanged.
 
-## Building and running
+## 游戏资源准备
 
-Requirements are as in the top-level [README](../README.md#quick-start-play-a-released-network), with game files of v0.114.0 (public-beta branch).
+使用自备的 Steam v0.114.0 游戏文件和 .NET 9 SDK。Windows 上从仓库根目录运行以下 PowerShell 命令。自定义 Steam 库时修改 `$install`。脚本核对安装目录的 `release_info.json`，并在本地 `out/` 中准备程序集和本地化资源。
 
-```bash
-V=v0.114.0
-# game files prepared as in the top-level README, into ~/.local/share/sls2/game/$V
-cd game-v0.114.0/engine/Sts2Headless && dotnet build -c Release -p:Sts2GameVersion=$V
-dotnet bin/Release/net9.0/Sts2Headless.dll selfcheck
+```powershell
+$install = Join-Path ${env:ProgramFiles(x86)} 'Steam/steamapps/common/Slay the Spire 2'
+$release = Get-Content (Join-Path $install 'release_info.json') -Raw | ConvertFrom-Json
+if ($release.version -ne 'v0.114.0') { throw "Expected v0.114.0, found $($release.version)" }
+$game = (New-Item -ItemType Directory -Force 'out/game/v0.114.0').FullName
+Copy-Item -Path (Join-Path $install 'data_sts2_windows_x86_64/*') -Destination $game -Recurse -Force
+python -X utf8 -I game-v0.114.0/tools/extract_pck.py (Join-Path $install 'SlayTheSpire2.pck') (Join-Path $game 'res') localization/eng/ localization/zhs/ localization/completion.json
 ```
 
-Run the Python tools from inside `game-v0.114.0/` so that they pick up this folder's `engine/` and catalog.
+Linux 使用对应 v0.114.0 安装中的游戏程序集目录，提取相同的本地化资源。MSBuild 默认使用 `~/.local/share/sls2/game/v0.114.0`，Windows 的 `~` 对应 `%USERPROFILE%`。构建时可以用 `-p:Sts2GameDir=<绝对路径>` 指定目录，运行时可用 `STS2_GAME_DIR` 指向另一份同版文件。
 
-## Checks
+继续按 [AGENTS.md](../AGENTS.md#构建) 构建并运行本仓库测试。目录依赖和协议见 [架构文档](../docs/architecture.md)。
 
-Reference engine: the top level of this repository built for v0.113.1. Details and the remaining differences are in `适配报告.md`.
+## Upstream checks
+
+The comparison used the upstream top-level engine built for v0.113.1. The upstream `适配报告.md` records the results and remaining differences.
 
 | Check | Result |
 |---|---|

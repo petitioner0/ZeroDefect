@@ -27,7 +27,6 @@ def deck_size_ref(character: str) -> tuple:
 class TrainConfig:
     run_dir: str = "runs/defect_combat"
     # 角色（2026-11-06 起可配，储君观测调研.md）：整局、战斗课程、评测、求解器导出都用它；卡池、遗物池、药水池按角色取（curriculum.CurriculumConfig.for_character）。
-    # 储君的帧是观测格式 20（引擎按角色定），模型要 n_zones ≥ 19（已知牌堆顶的区域 16–18）
     character: str = "DEFECT"
     # 规模（租用机上按 calibrate.py 的结果设置）
     actors: int = 2                 # 采集进程数

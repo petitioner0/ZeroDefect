@@ -1,22 +1,17 @@
-"""游戏版本与按版本分的路径（版本只写在 engine/game_version.txt，引擎模块与游戏更新适配.md 第五节）。
-
-游戏更新时改那一个文件；内容目录 engine/catalog/<版本>/、游戏文件 ~/.local/share/sls2/game/<版本>/ 都按它找。
-文件不在（只部署了 python/ 的机器）时退回 v0.111.0，不让训练因为缺一个文本文件起不来。
-"""
+"""从 engine/game_version.txt 读取当前游戏版本和默认目录。"""
 from __future__ import annotations
 
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-_FALLBACK = "v0.111.0"
 
 
 def game_version() -> str:
-    try:
-        v = (REPO / "engine" / "game_version.txt").read_text(encoding="utf-8").strip()
-        return v or _FALLBACK
-    except OSError:
-        return _FALLBACK
+    path = REPO / "engine" / "game_version.txt"
+    version = path.read_text(encoding="utf-8").strip()
+    if not version:
+        raise ValueError(f"游戏版本文件为空：{path}")
+    return version
 
 
 GAME_VERSION = game_version()

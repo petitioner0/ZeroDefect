@@ -206,6 +206,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
         for k, seed in enumerate(eval_seeds):
             tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
+                       "map_path_max_length": cfg.model.strategic_path_length,
                        "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc}, MODE_RUN, "run"))
         for s in combat_specs:
             tasks.put(({"mode": "combat", "spec": s, **lc}, MODE_COMBAT, "combat"))

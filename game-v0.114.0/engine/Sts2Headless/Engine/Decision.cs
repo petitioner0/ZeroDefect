@@ -66,6 +66,7 @@ public sealed class Decision(DecisionKind kind)
 {
     public DecisionKind Kind { get; } = kind;
     public List<Choice> Choices { get; } = new();
+    internal MapPathPlan? MapPlan { get; init; }
     /// <summary>选牌界面中已选的张数（其余决策为 0）。</summary>
     public int Selected { get; init; }
     public string Context { get; init; } = "";

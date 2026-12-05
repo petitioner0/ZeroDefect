@@ -19,7 +19,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from sts2env.protocol import FORMAT_VERSION, DecisionKind, TokenKind, Zone, format_for
+from sts2env.gamever import GAME_VERSION
+from sts2env.protocol import DecisionKind, TokenKind, Zone, format_for
 
 import threading
 
@@ -31,8 +32,8 @@ from .config import TrainConfig
 from .distill import DistillBuffer
 from .features import Ragged, collate_ragged
 from .catalog import Catalog
-from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_meta, use_tf32, zero_new_vocab
-from .content import CATALOG_VERSION, remap_columns
+from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, load_state, packed_meta, use_tf32, zero_new_vocab
+from .ppo import clipped_policy_loss, gae
 from .muon import Muon, select as muon_select
 from .search_kl import kl_loss as search_kl_loss
 from .schedulefree import AdamScheduleFree
@@ -42,37 +43,23 @@ from . import winprob_online as wpo
 VOCAB_N_LEGACY = 1873
 
 
+def _drop_content_prior_slot(state: dict | None, has_content_prior: bool) -> dict | None:
+    if not has_content_prior or state is None or len(state["param_groups"]) <= 5:
+        return state
+    # 历史检查点把内容先验放在第六组的最后。
+    groups = list(state["param_groups"])
+    group = groups[5]
+    params = group["params"]
+    groups[5] = {**group, "params": params[:-1]}
+    return {**state, "param_groups": groups, "state": {k: v for k, v in state["state"].items() if k != params[-1]}}
+
+
 def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0, extra: dict | None = None) -> None:
     """extra：随权重一起发给采集进程的其他内容（胜率势能的模型与系数，决策记录 189）。"""
     tmp = path.with_suffix(".tmp")
     torch.save({"version": version, "progress": progress, "shaping": shaping,
                 "state": {k: v.detach().cpu() for k, v in net.state_dict().items()}, **(extra or {})}, tmp)
     os.replace(tmp, path)
-
-
-def gae(values: np.ndarray, rewards: np.ndarray, gamma: float, lam: float, cut: np.ndarray | None = None, boot: float = 0.0,
-        nv: np.ndarray | None = None, luck: list | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """单条轨迹或整局的一段；boot 为最后一步之后那一步的价值（对局结束为 0，整局中途送出的段为下一段第一步的价值）。
-    cut 为 True 的步（强制探索改过的离策略步）：前面各步的优势到这一步截断，用它的价值估计自举。
-    nv（运气校正，config.luck_cv，铁甲战士决策记录第 20 条）：有限值的步，δ 里的下一步价值换成“平均运气下”的 V̄；
-    luck 不为 None 时累加 [步数, Σ运气, Σ运气², Σδ², Σδ'²]（运气 = 真实下一步价值 − V̄），只统计、不影响结果。"""
-    n = len(values)
-    next_v = np.append(values[1:], boot)
-    if nv is not None and len(nv) == n and (m := np.isfinite(nv)).any():
-        if luck is not None:
-            lk = next_v[m] - nv[m]
-            d0 = rewards[m] + gamma * next_v[m] - values[m]
-            luck[0] += int(m.sum()); luck[1] += float(lk.sum()); luck[2] += float((lk * lk).sum())
-            luck[3] += float((d0 * d0).sum()); luck[4] += float(((d0 - gamma * lk) ** 2).sum())
-        next_v = np.where(m, nv, next_v)
-    delta = rewards + gamma * next_v - values
-    adv = np.zeros(n, np.float32); acc = 0.0
-    for i in range(n - 1, -1, -1):
-        acc = delta[i] + gamma * lam * acc
-        adv[i] = acc
-        if cut is not None and cut[i]:
-            acc = 0.0
-    return adv, adv + values
 
 
 # 梯度分解（诊断）：主干 = 编码器与各类嵌入、汇总、绑定网络等策略和价值共用的部分；这些前缀是各个头与只进价值头的特权通道
@@ -439,7 +426,7 @@ def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, to
         return
     tmp = path.with_suffix(".tmp")
     torch.save({"version": version, "progress": progress, "total_steps": total_steps, "phi_steps": phi_steps, "vocab_n": vocab_n, "obs_format": format_for(cfg.character), "state": net.state_dict(),
-                "content_names": list(getattr(net, "content_names", ())), "catalog_version": CATALOG_VERSION,
+                "catalog_version": GAME_VERSION,
                 "opt": opt.adam_state_dict() if hasattr(opt, "adam_state_dict") else opt.state_dict(),     # 免调度时存成普通 Adam 也能载入的样子
                 "config": cfg.to_dict(), **(extra or {})}, tmp)
     os.replace(tmp, path)
@@ -632,8 +619,6 @@ def main(argv=None):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
     if any(any(float(x) > 0 for x in (v or {}).values()) for v in (cfg.combat_explore or {}).values()) and not cfg.explore_offpolicy:
         raise SystemExit("combat_explore 要求 explore_offpolicy 为开（改选的步要按行为分布 μ 算比率，决策记录 238）")
-    if format_for(cfg.character) >= 20 and cfg.model.n_zones < 19:
-        raise SystemExit(f"{cfg.character} 的帧是观测格式 {format_for(cfg.character)}，已知牌堆顶在区域 16–18：model.n_zones 要不小于 19（现在 {cfg.model.n_zones}）")
     # kill（SIGTERM）时走 finally：通知采集进程退出并保存检查点
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     run_dir = Path(cfg.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
@@ -677,7 +662,7 @@ def main(argv=None):
     macro_params = list(net.cand_mlp_m.parameters()) + list(net.value_mlp_m.parameters())
     boss_params = list(net.boss_emb.parameters())
     move_params = list(net.move_in.parameters()) + list(net.move_out.parameters())
-    v9_params = list(net.feat_x.parameters()) + list(net.cand_feat_x.parameters()) + list(net.content_proj.parameters())   # 观测格式版本 9 与内容先验
+    v9_params = list(net.feat_x.parameters()) + list(net.cand_feat_x.parameters())
     new_ids = {id(p) for p in phi_params + macro_params + boss_params + move_params + v9_params}
     main_params = [p for p in net.parameters() if id(p) not in new_ids]
     v10_params = list(net.feat_c.parameters())     # 观测格式版本 10：生物记录的回合结束预演
@@ -744,17 +729,13 @@ def main(argv=None):
     vocab_n = Catalog().vocab_size
     ckpt = run_dir / "latest.pt"
     ema_loaded = None
-    cn_remap = None         # 换了内容目录时内容先验各列的对齐函数（见下）
+    sf_state = None
     if ckpt.exists():
         blob = torch.load(ckpt, map_location=device, weights_only=False)
-        # 换了游戏版本（内容目录）时，内容先验的列按特征名对齐（content.remap_columns）；权重、Adam 的矩、Muon 的动量、滑动平均都要对齐
-        cn_old = checkpoint_content_names(net, blob["state"].get("content_proj.weight"), blob.get("content_names"))
-        cn_remap = (lambda t: remap_columns(t, cn_old, net.content_names)[0]) if cn_old is not None and cn_old != net.content_names else None
-        load_state(net, blob["state"], blob.get("content_names"))
+        has_content_prior = "content_proj.weight" in blob["state"]
+        load_state(net, blob["state"])
         ema_loaded = blob.get("ema")
-        if cn_remap is not None and ema_loaded is not None and "content_proj.weight" in ema_loaded:
-            ema_loaded = {**ema_loaded, "content_proj.weight": cn_remap(ema_loaded["content_proj.weight"])}
-            print("滑动平均权重：内容先验的列按特征名对齐", flush=True)
+        sf_state = _drop_content_prior_slot(blob.get("opt_sf"), has_content_prior)
         old_n = blob.get("vocab_n") or VOCAB_N_LEGACY
         if old_n < vocab_n:
             n_unk = zero_new_vocab(net, old_n, vocab_n)
@@ -790,7 +771,7 @@ def main(argv=None):
                 net.kind_emb.weight[int(TokenKind.COMBAT_STAT)].zero_()
             print("观测格式升到版本 11：记录类型 15 的嵌入行已清零", flush=True)
         if "opt" in blob:
-            sd = blob["opt"]
+            sd = _drop_content_prior_slot(blob["opt"], has_content_prior)
             # 排在最后的几组可开关的参数（整局预生成内容 fut、分类价值头 hl、战斗辅助头 aux；决策记录 259、261）：检查点与现在开关不同时，
             # 按名字把检查点的组对到现在的组上，关掉的组连同状态去掉，新开的组从零开始（下面补组），参数编号按新顺序重排
             om = (blob.get("config") or {}).get("model") or {}
@@ -819,21 +800,6 @@ def main(argv=None):
                 g["params"] = list(range(n0, n0 + len(groups[len(sd["param_groups"])])))
                 sd["param_groups"].append(g)
             opt.load_state_dict(sd)
-            # 参数比检查点里的宽（内容先验追加了特征列，决策记录 180）：Adam 的一、二阶矩按新形状补 0；
-            # 换了游戏版本时内容先验的列按特征名对齐（cn_remap，v0.113.0 起）
-            for p in net.parameters():
-                st = opt.state.get(p)
-                for k in ("exp_avg", "exp_avg_sq"):
-                    if st and k in st and st[k].shape != p.shape and st[k].dim() == p.dim() and st[k].shape[0] == p.shape[0]:
-                        if cn_remap is not None and p is net.content_proj.weight:
-                            st[k] = cn_remap(st[k]).contiguous()
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 按特征名对齐", flush=True)
-                        elif st[k].shape[1] < p.shape[1]:
-                            st[k] = torch.cat([st[k], st[k].new_zeros(p.shape[0], p.shape[1] - st[k].shape[1])], 1)
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 按新形状补 0", flush=True)
-                        else:       # 关掉后来追加的内容先验列（决策记录 264）：截掉最后几列
-                            st[k] = st[k][:, :p.shape[1]].contiguous()
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 截掉多出的列", flush=True)
         else:
             # 模型扩容后的检查点（tools/grow_model.py）不带优化器状态：全新的 Adam 头几步步子偏大，先从一成学习率逐步升上去
             warmup_left = cfg.opt_warmup
@@ -852,7 +818,7 @@ def main(argv=None):
     # 检查点里有 opt_sf 就接着它，否则从当前的 Adam 切过来（z 从当前参数起，二阶矩接着 Adam 的）
     if cfg.sf_adam:
         opt, sf_msg = AdamScheduleFree.from_adam(opt, lr=cfg.sf_lr or cfg.lr, betas=(cfg.sf_beta1, cfg.sf_beta2), warmup_steps=cfg.sf_warmup,
-                                                 r=cfg.sf_r, weight_lr_power=cfg.sf_power, sf_state=blob.get("opt_sf") if ckpt.exists() else None,
+                                                 r=cfg.sf_r, weight_lr_power=cfg.sf_power, sf_state=sf_state,
                                                  exclude={id(p) for _, p, _ in muon_select(net)} if cfg.optimizer == "muon" else None)
         print(f"免调度 Adam（Adam 部分，Muon 不变）：学习率 {cfg.sf_lr or cfg.lr}，β {cfg.sf_beta1} / {cfg.sf_beta2}，预热 {cfg.sf_warmup} 步，"
               f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
@@ -861,9 +827,6 @@ def main(argv=None):
         muon = Muon(muon_select(net), cfg.muon_lr or cfg.lr, cfg.muon_momentum, cfg.muon_nesterov, cfg.muon_ns_steps,
                     sf=cfg.sf_muon, sf_beta=cfg.sf_beta1, sf_warmup=cfg.sf_warmup, sf_power=cfg.sf_power, sf_r=cfg.sf_r)     # sf_muon：免调度平均（愚者决策记录第 16 条）
         msd = blob.get("muon") if ckpt.exists() else None
-        if msd and cn_remap is not None and "content_proj.weight" in (msd.get("buf") or {}):
-            msd = {**msd, "buf": {**msd["buf"], "content_proj.weight": cn_remap(msd["buf"]["content_proj.weight"])}}
-            print("Muon 动量：内容先验的列按特征名对齐", flush=True)
         n_ok = muon.load_state_dict(msd) if msd else muon.init_from_adam(opt)
         opt.muon = muon
         n_el = sum(p.numel() for p in muon.params)
@@ -1256,7 +1219,7 @@ def main(argv=None):
                     logits, v = logits.float(), v.float()
                     dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
                     lp = dist.log_prob(a); ratio = torch.exp(lp - olp)
-                    l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / W.sum()
+                    l_pi = clipped_policy_loss(ratio, A, cfg.clip, W)
                     l_v = F.mse_loss(v, R)
                     l_vt = l_v      # 进损失的价值项；分类价值头打开时换成 (1 − β) × 数值头均方误差 + hl_coef × 交叉熵
                     if cfg.model.value_hl:

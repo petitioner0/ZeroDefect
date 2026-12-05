@@ -693,15 +693,11 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     grp["seed"], grp["left"] = spec["seed"], cfg.run_group
                 spec["seed"] = grp["seed"]; spec["grp"] = cfg.run_group; grp["left"] -= 1
             a = int(rng.choice(len(start_p), p=start_p)) if start_p[0] < 1 else 0
-            # privileged：只有训练采集要特权特征（抽牌顺序、预抽的遭遇、怪物抽签推演），只给价值网络；评测、实机、搜索都不要（决策记录 161）
-            req = {"op": "reset", "mode": "run", "snapshots": True, "route_summary": cfg.route_summary, "privileged": True,
+            req = {"op": "reset", "mode": "run", "snapshots": True,
+                   "map_path_max_length": cfg.model.strategic_path_length,
                    **{k: v for k, v in spec.items() if k != "grp"}}
             req.update(cfg.cut_flags())         # 局面重复截断、跨回合无进展判输（引擎 RunSession.LoopCut、StallTurns）
             req.update(bonus_flags)             # 训练加血（铁甲战士决策记录第 24 条），关闭时为空
-            if cfg.model.future_content:
-                req["future_content"] = True    # 整局预生成内容（决策记录 259）：战斗外的帧多出类型 17 的记录，只进价值头
-            if cfg.model.oracle:
-                req["oracle"] = True            # 预知记录（决策记录 280）：战斗外的帧多出类型 20 的记录，只进价值头
             if cfg.manual_gold_start is not None and rng.random() < ramp(cfg.manual_gold_start, cfg.manual_gold_span, version):
                 req["auto_gold"] = False        # 金币改由策略领（决策记录 160），按版本逐步提高这样开局的比例
             if a and act_pools.get(a):       # 中途开局：从这一幕的开幕快照里随机取一份；池子还空就从第一层开
@@ -723,7 +719,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             trajs[i] = Trajectory(MODE_COMBAT, version, spec)
             trajs[i].label_view = None
             trajs[i].pq_v = None
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
+            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, **cfg.cut_flags(), **bonus_flags}
             if value_probe:
                 value_probe.begin(trajs[i])
             env.send(i, trajs[i].req)
@@ -737,7 +733,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             trajs[i] = Trajectory(MODE_COMBAT, version, spec)
             trajs[i].label_view = view
             trajs[i].pq_v = pv
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
+            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, **cfg.cut_flags(), **bonus_flags}
             if value_probe:
                 value_probe.begin(trajs[i])
             env.send(i, trajs[i].req)

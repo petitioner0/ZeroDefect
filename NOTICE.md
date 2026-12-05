@@ -26,4 +26,4 @@ Machine hostnames, IP addresses, ports, SSH key file names, a dashboard domain, 
 
 ## How the code was written
 
-The code, the experiments and most of the documents were produced by AI coding assistants (mainly Claude Code, and Codex for side tooling) under the direction of the project's owner; see [docs/16](docs/16_how_the_project_was_run.md). Code comments and the original records are in Chinese.
+The code, the experiments and most of the documents were produced by AI coding assistants (mainly Claude Code, and Codex for side tooling) under the direction of the project's owner; see [the upstream project record](https://github.com/hmty-CHEN/AlphaDefect-Public/blob/51b6ccba61d181740a040be0d76874a8f72ad544/docs/16_how_the_project_was_run.md). Code comments and the original records are in Chinese.

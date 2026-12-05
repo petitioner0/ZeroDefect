@@ -4,48 +4,18 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import IntEnum
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-FORMAT_VERSION = 19     # 版本 19（决策记录 227）：候选级的格挡与回合末掉血预演、下回合实际进手张数、商店里买不起的商品。
-# 版本 18（决策记录 210）：奖励页与选牌时亮出全部没领的卡牌奖励和其他奖励、问号房实际概率、滑脚木桥重抽候选池、下回合抽牌张数
-# 版本 17（决策记录 209）：商店删牌次数与下一次价格、能力在列表里的先后、无休手斧与流星锤的回手资格、迭代本回合是否还能触发
-# 版本 16（决策记录 204–206）：有效抽牌、事件选项展示过的信息、休息前确定的回血、会员卡折后价、传送带取菜数
-# 版本 13 只在原有布局里加了记录（卡牌苦痛的能力记录、战斗外的路线摘要）和以前为 0 的特征位置，版本 12 的帧照样能读（新信息为 0）：
-# 实机桥接换新引擎之前，新的 Python 端仍能接旧桥接
-# 版本 20（储君，2026-11-06，储君观测调研.md）：只有储君的帧是这个版本（引擎按角色定，其他角色仍为 19，逐字节与以前相同）。布局与 19 相同，
-# 新信息都在原有的列或新的区域、记录里：已知的抽牌堆顶部（区域 16–18）、手牌星费带修正与“星 X 费”（卡牌特征 1 为 2）、X 费攻击的预览段数、
-# 遗物 8 本回合已触发、能力 8–11 内部数据、星的战斗统计（能力类记录 STAT:STARS）。FORMAT_VERSION 仍为 19（实机桥接按它核对）
-# 版本 21（静默猎手，2026-11-08，猎人观测调研.md）：只有静默猎手的帧是这个版本。布局与 20 相同，内容是格式 20 再加：敌人中毒记录 12、13
-# （下一个敌方回合开始时毒实际打掉的血、毒不毒得死），刀刃陷阱与毒性爆发的候选 4–7，出牌附带的紧勒、群蛇形态算进候选 4–7、余像算进候选 8，
-# 战斗计数子类型 2（本回合弃牌数、本场抽牌数）。故障机器人仍为 19、储君仍为 20
-# 版本 22（铁甲战士、亡灵契约师，2026-11-08，铁甲与亡灵契约师观测调研.md）：只有这两个角色的帧是这个版本。布局与 21 相同，内容是格式 21 再加：
-# 奥斯提替玩家挨打算进回合结束预演（奥斯提记录 16–17 为它预计掉的血与剩下的生命）、奥斯提的能力在我方区域、奥斯提出手的伤害预览、召唤与出牌自伤进候选 10、
-# 灾厄记录 12–13、末日降临的处决、狂怒 / 无惧疼痛 / 骨笛的格挡与卡戎之灰 / 势不可当 / 狱火的伤害进候选 4–8、荆棘与火焰屏障的反伤、
-# 虚无牌回合末消耗的无惧疼痛与卡戎之灰、战斗计数子类型 3。故障机器人 19、储君 20、静默猎手 21 不变
-# 版本 23（静默猎手第二版，2026-11-10，猎人观测调研.md 第七节）：由格式 21 分出（不含格式 22 的其余内容），布局与 21 相同，只改数值：
-# 候选 10–11 算上这一步给敌人上的虚弱与减力量、让敌人涨的伤害（实验体的激怒、感染棱柱的感染）、加毒与打伤之后毒得死的敌人，
-# 格式 22 的荆棘反伤与凋萎，回合结束预演判断毒得死改用含滑溜等修正的毒伤。2026-11-10 起静默猎手默认就是这个格式（猎人决策记录第 9 条），
-# 与引擎 Observation.FormatFor 一起改的；reset 带 "obs_format": 21 仍可要格式 21
-# 版本 24（Fool，游戏 v0.113.0 的新角色，2026-11-12）：格式 23 的全部内容加格式 22 的灾厄 12–13，再加 Fool 专属：战斗计数子类型 4（箭矢、旋律、
-# 本场生成的悲伤）、扎穿能力记录 12–13（扎着几支箭、全部拔出还要打几段）、没有可用的箭时射击牌伤害预览为 0、钉住对没被扎穿的目标为 0、
-# 弹跳下回合回手。布局与 21–23 相同，只有 Fool 的帧是这个版本
-# 版本 25（Fool 第二版，2026-11-13，游戏更新v0.113.0/观测独立核查.md）：格式 24 的全部内容，再加出牌候选 4–8 的 Fool 附带伤害与附带格挡（爆炸箭矢、散雨溅射、
-# 暴力和弦、大树将倾、审判；歌之道、摇篮曲、万事无忧、合股线；啾 四肢、啾 坚定的多次格挡），重复射击的 X 段，Fx23 加刻薄、蹒跚射击、钉住、女皇，
-# 回合结束预演算傻瓜的回合末自动出牌、瓦皮替玩家挨打、背包里射击牌受可用箭数限制，我方宠物（瓦皮）的能力在我方区域、不输出招式。
-# 布局与 24 相同。2026-11-13 起 Fool 默认就是这个格式（与引擎 Observation.FormatFor 一起改的）；reset 带 "obs_format": 24 仍可要格式 24
-# 版本 26（Fool 第三版，2026-11-13 下午，游戏更新v0.113.0/观测独立核查.md 第十二节）：格式 25 的全部内容，候选特征从 12 项加到 14 项：
-# 12 这一步当场得到的能量，13 这一步之后进手的牌数（抽牌、回手）。只有 Fool 的帧是这个版本；别的版本的帧解析时补 0。
-# 2026-11-13 下午起 Fool 默认就是这个格式；reset 带 "obs_format": 25 仍可要格式 25
-# 版本 27（Fool 第四版，2026-11-14，观测格式.md 四之十二）：格式 26 的全部内容，每条记录的特征从 20 项加到 22 项：手牌记录 20 标黄、21 标红
-# （游戏自己给牌算的发光判断 CardModel.ShouldGlowGold / ShouldGlowRed），别的记录这两项为 0；别的版本的帧解析时补 0。
-# 2026-11-14 起 Fool 默认就是这个格式；别的角色 reset 带 "obs_format": 27 也可以要（恐惧线的故障机器人）；reset 带 "obs_format": 26 仍可要格式 26
-# 版本 28（铁甲战士第二版，2026-11-17，铁甲战士决策记录第 1 条）：格式 27 的全部内容（候选 14 项、记录 22 项特征）再加格式 22 的铁甲战士、亡灵契约师内容
-# （出牌自伤与召唤进候选 10，狂怒、无惧疼痛、卡戎之灰、势不可当、狱火等附带效果，虚无回合末消耗，奥斯提，战斗计数子类型 3）。布局同 27。
-# 2026-11-17 起铁甲战士默认就是这个格式，亡灵契约师同日稍后也改为 28（亡灵契约师决策记录第 2 条）；reset 带 "obs_format": 22、27 仍可要旧格式
-# 版本 29（六个角色统一，2026-11-20，研究报告/2026-11-20_全角色观测缺口调研/R3-格式29规格.md，铁甲战士决策记录第 27 条）：格式 28 的全部内容加本次修正；
-# 每条记录的特征 22 → 30 项（新列 22–29 按记录类型各自编号），每个候选的特征 14 → 20 项（新列 14–19 战斗内外各自编号），帧头不变
-COMPAT_VERSIONS = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+if TYPE_CHECKING:
+    from .observation import ActionCandidate, CombatObservation, EntityObservation, MapObservation, ResourceObservation
+
+FIRST_PUBLIC_FORMAT = 30
+FORMAT_MAP_PATHS = 31
+FORMAT_VERSION = 32
+# 历史帧只用于诊断。各格式的列宽保留在下方，公开观测见 docs/observation-schema.md。
+COMPAT_VERSIONS = range(12, FORMAT_VERSION + 1)
 FORMAT_REGENT = 20
 FORMAT_SILENT = 21
 FORMAT_IRON_NECRO = 22
@@ -56,13 +26,9 @@ FORMAT_FOOL3 = 26
 FORMAT_FOOL4 = 27
 FORMAT_IRON2 = 28
 FORMAT_ALL = 29
-FORMAT_BY_CHARACTER = {"REGENT": FORMAT_REGENT, "SILENT": FORMAT_SILENT2, "IRONCLAD": FORMAT_ALL, "NECROBINDER": FORMAT_IRON2,
-                       "FOOL": FORMAT_FOOL4}
-
-
 def format_for(character: str) -> int:
-    """这个角色的帧是哪个观测格式（与引擎 Observation.FormatFor 的按角色查表一致）：储君 20，静默猎手 23（2026-11-10 前为 21），铁甲战士 29（2026-11-20 前为 28，2026-11-17 前为 22），亡灵契约师 28（2026-11-17 前为 22），Fool 27（2026-11-14 前为 26，再之前 25、24），其余 19。"""
-    return FORMAT_BY_CHARACTER.get(character, FORMAT_VERSION)
+    """六个角色使用相同的当前格式。"""
+    return FORMAT_VERSION
 HEADER_INTS = 34
 HEADER_INTS_V18 = 32     # 版本 18 的头部长度（版本 19 加了 32、33：留到下回合的手牌张数、下回合实际能进手的张数，决策记录 227）
 HEADER_INTS_V17 = 30     # 版本 17 的头部长度（版本 18 加了 30、31：还没领的卡牌奖励个数、下回合名义抽牌张数，决策记录 210）
@@ -79,6 +45,7 @@ def tok_feats_n(ver: int) -> int:
     """这个版本的帧里每条记录有几个特征（解析原始字节的工具用；parse 之后一律补到 TOK_FEATS）。"""
     return TOK_FEATS if ver >= 29 else TOK_FEATS_V28 if ver >= 27 else TOK_FEATS_V26
 CAND_INTS, CAND_FEATS = 5, 20
+PUBLIC_CAND_FEATS = 3
 CAND_FEATS_V28 = 14     # 版本 26–28 每个候选 14 个特征（版本 29 加了 14–19）
 CAND_FEATS_V25 = 12     # 版本 19–25 每个候选 12 个特征（版本 26 加了 12、13：这一步当场得到的能量、之后进手的牌数）
 CAND_FEATS_V18 = 8      # 版本 18 及以前每个候选 8 个特征（版本 19 加了 8–11：当场格挡、冰霜被动变化、做完这一步结束回合的预计掉血、剩余生命）
@@ -166,18 +133,49 @@ class Zone(IntEnum):
     DRAW_TOP3 = 18          # 第 3 张及以后
 
 
+@dataclass(frozen=True)
+class MapPathData:
+    lengths: np.ndarray
+    node_type_ids: np.ndarray  # [路径候选数, 配置上限]，0 是填充
+    representative_node_ids: tuple[tuple[int, ...], ...] | np.ndarray
+    raw_count: int
+    elapsed_microseconds: int
+    free_travel_uses: int
+    path_width: int | None = None
+
+    @property
+    def model_types(self) -> np.ndarray:
+        return self.node_type_ids[:, :int(self.lengths.max(initial=0))]
+
+    @property
+    def next_node_ids(self) -> tuple[int, ...]:
+        if isinstance(self.representative_node_ids, np.ndarray):
+            return tuple(self.representative_node_ids[:, 0].tolist())
+        return tuple(int(path[0]) for path in self.representative_node_ids)
+
+    @property
+    def max_length(self) -> int:
+        return self.path_width or self.node_type_ids.shape[1]
+
+
 @dataclass
 class Obs:
-    """一个决策点的观测。tok_* 为实体记录，cand_* 为候选；tok_priv 是隐藏信息，只能给价值网络用。"""
-    header: np.ndarray            # int32[18]
+    """一个决策点的观测。公开格式的 tok_priv 全零，用于兼容批次布局。"""
+    header: np.ndarray            # int32[34]
     tok_ints: np.ndarray          # int32[n, 5]：类型、词表 ID、区域、所属记录、附加 ID
     tok_feats: np.ndarray         # float32[n, TOK_FEATS]（版本 27 以前的帧 20–21 补 0）
     tok_priv: np.ndarray          # float32[n, 2]
     cand_ints: np.ndarray         # int32[m, 5]：动作类型、记录 A、记录 B、词表 ID、保留
-    cand_feats: np.ndarray        # float32[m, 4]
+    cand_feats: np.ndarray        # float32[m, CAND_FEATS]
     labels: list[str] = field(default_factory=list)
     extra: dict | None = None     # 整局 reset 带 snapshots 时：选路线帧有 "snapshot"（玩家快照 JSON 文本），战斗开始帧有 "combat"
+    map_paths: MapPathData | None = None
+    wire_bytes: int = 0
+    map_boss_node_id: int | None = None
+    map_free_travel_uses: int = 0
 
+    @property
+    def format_version(self) -> int: return int(self.header[0])
     @property
     def decision(self) -> DecisionKind: return DecisionKind(int(self.header[1]))
     @property
@@ -209,8 +207,40 @@ class Obs:
         """本幕 Boss 与第二个 Boss 的词表 ID（没有为 0）；战斗模式只在打 Boss 时有。"""
         return int(self.header[16]), int(self.header[17])
 
+    @property
+    def combat(self) -> CombatObservation | None:
+        from .observation import CombatObservation
+        self._require_public()
+        return CombatObservation.from_obs(self) if self.in_combat else None
 
-def parse(buf: bytes) -> Obs:
+    @property
+    def resources(self) -> ResourceObservation:
+        from .observation import ResourceObservation
+        self._require_public()
+        return ResourceObservation.from_obs(self)
+
+    @property
+    def map(self) -> MapObservation:
+        from .observation import MapObservation
+        self._require_public()
+        return MapObservation.from_obs(self)
+
+    @property
+    def actions(self) -> tuple[ActionCandidate, ...]:
+        from .observation import ActionCandidate
+        self._require_public()
+        return tuple(ActionCandidate.from_obs(self, i) for i in range(self.num_actions))
+
+    def entity(self, instance_id: int) -> EntityObservation:
+        from .observation import EntityObservation
+        return EntityObservation.from_obs(self, instance_id)
+
+    def _require_public(self) -> None:
+        if not FIRST_PUBLIC_FORMAT <= self.format_version <= FORMAT_VERSION:
+            raise ValueError(f"公开观测接口需要格式 {FIRST_PUBLIC_FORMAT}–{FORMAT_VERSION}，收到 {self.format_version}")
+
+
+def parse(buf: bytes, *, compact: bool = False) -> Obs:
     ver = int(np.frombuffer(buf, dtype=np.int32, count=1)[0])
     if ver not in COMPAT_VERSIONS:
         raise ValueError(f"观测格式版本不符：引擎 {ver}，Python {FORMAT_VERSION}")
@@ -230,12 +260,44 @@ def parse(buf: bytes) -> Obs:
     tok_feats = take(np.float32, n * ntf, (n, ntf))
     if ntf < TOK_FEATS:         # 旧版本的帧：新加的记录特征补 0
         tok_feats = np.pad(tok_feats, ((0, 0), (0, TOK_FEATS - ntf)))
-    tok_priv = take(np.float32, n * TOK_PRIV, (n, TOK_PRIV))
+    tok_priv = (np.broadcast_to(np.float32(0), (n, TOK_PRIV)) if compact and ver >= FIRST_PUBLIC_FORMAT else
+                np.zeros((n, TOK_PRIV), np.float32) if ver >= FIRST_PUBLIC_FORMAT
+                else take(np.float32, n * TOK_PRIV, (n, TOK_PRIV)))
     cand_ints = take(np.int32, m * CAND_INTS, (m, CAND_INTS))
-    ncf = CAND_FEATS if ver >= 29 else CAND_FEATS_V28 if ver >= 26 else CAND_FEATS_V25 if ver >= 19 else CAND_FEATS_V18
+    ncf = (PUBLIC_CAND_FEATS if ver >= FIRST_PUBLIC_FORMAT else CAND_FEATS if ver == 29 else
+           CAND_FEATS_V28 if ver >= 26 else CAND_FEATS_V25 if ver >= 19 else CAND_FEATS_V18)
     cand_feats = take(np.float32, m * ncf, (m, ncf))
-    if ncf < CAND_FEATS:        # 旧版本的帧：新加的候选特征补 0
+    if ncf < CAND_FEATS and not (compact and ver >= FIRST_PUBLIC_FORMAT):
         cand_feats = np.pad(cand_feats, ((0, 0), (0, CAND_FEATS - ncf)))
+    map_paths = None
+    if ver == FORMAT_MAP_PATHS and a[1] == DecisionKind.MAP:
+        width, raw_count, paths, microseconds, free_uses = map(int, take(np.int32, 5, (5,)))
+        dense = None
+        if compact and paths:
+            length = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
+            count = paths * (1 + 2 * length)
+            if 1 <= length <= width and off + 4 * count <= len(buf):
+                rows = np.frombuffer(buf, dtype=np.int32, count=count, offset=off).reshape(paths, 1 + 2 * length)
+                if np.all(rows[:, 0] == length):
+                    dense = MapPathData(rows[:, 0], rows[:, 1:1 + length], rows[:, 1 + length:], raw_count,
+                                        microseconds, free_uses, width)
+                    off += 4 * count
+        if dense is None:
+            lengths = np.empty(paths, np.int32)
+            types = np.zeros((paths, width), np.int32)
+            representatives = []
+            for row in range(paths):
+                length = int(take(np.int32, 1, (1,))[0])
+                if not 1 <= length <= width:
+                    raise ValueError(f"地图路径长度 {length} 超出 1–{width}")
+                lengths[row] = length
+                types[row, :length] = take(np.int32, length, (length,))
+                representatives.append(tuple(map(int, take(np.int32, length, (length,)))))
+            dense = MapPathData(lengths, types, tuple(representatives), raw_count, microseconds, free_uses)
+        map_paths = dense
+    boss_node_id, free_travel_uses = None, 0
+    if ver >= 32 and a[1] == DecisionKind.MAP:
+        boss_node_id, free_travel_uses = map(int, take(np.int32, 2, (2,)))
     label_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
     off += 4
     labels = json.loads(buf[off:off + label_len].decode("utf-8")) if label_len else []
@@ -244,4 +306,5 @@ def parse(buf: bytes) -> Obs:
     if len(buf) >= off + 4:
         extra_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
         extra = json.loads(buf[off + 4:off + 4 + extra_len].decode("utf-8"))
-    return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra)
+    return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra, map_paths, len(buf) + 4,
+               boss_node_id, free_travel_uses)

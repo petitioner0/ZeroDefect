@@ -221,12 +221,15 @@ def encode_ragged(r: Ragged, with_priv: bool = False) -> list:
     if h.shape[1] < HEADER_INTS:
         h = np.pad(h, ((0, 0), (0, HEADER_INTS - h.shape[1])))
     cf = r.cand_feats if r.cand_feats.shape[1] >= CAND_FEATS else np.pad(r.cand_feats, ((0, 0), (0, CAND_FEATS - r.cand_feats.shape[1])))
-    parts = [_REQ.pack(N, ST, SC, 1 if with_priv else 0), r.modes().astype(np.int32), h.astype(np.int32),
+    flags = int(with_priv) | (2 if r.path_types is not None else 0)
+    parts = [_REQ.pack(N, ST, SC, flags), r.modes().astype(np.int32), h.astype(np.int32),
              np.diff(r.tok_off).astype(np.int32), np.diff(r.cand_off).astype(np.int32),
              r.tok_ints.astype(np.int32), r.tok_feats.astype(np.float32)]
     if with_priv:
         parts.append(r.tok_priv.astype(np.float32))
     parts += [r.cand_ints.astype(np.int32), cf.astype(np.float32)]
+    if r.path_types is not None:
+        parts += [struct.pack("<I", r.path_types.shape[1]), r.path_types.astype(np.int32)]
     return parts
 
 
@@ -251,6 +254,9 @@ def decode_ragged(buf) -> Ragged:
     r = Ragged(header, ti, tf, tp, np.concatenate([[0], np.cumsum(tn)]).astype(np.int64), ci, cf,
                np.concatenate([[0], np.cumsum(cn)]).astype(np.int64))
     r.mode = modes.astype(np.int64)
+    if flags & 2:
+        width = int(take(np.int32, 1, (1,))[0])
+        r.path_types = take(np.int32, SC * width, (SC, width))
     return r
 
 
