@@ -120,7 +120,15 @@ class RoutedPPOTrainerTest(unittest.TestCase):
             collector = GroupRolloutCollector(env, k=2)
             published = trainer.policies
             old_biases = [model.critic_head[-1].bias.detach().clone() for model in models]
-            result = trainer.run_iteration(collector, ("ZDGRP", "ZDSMOKE"), character="DEFECT", ascension=0, policy_seed=5)
+            game_seeds = ("ZDGRP", "ZDSMOKE")
+            result = trainer.run_iteration(collector, game_seeds, character="DEFECT", ascension=0, policy_seed=5)
+            self.assertEqual(tuple(group.game_seed for group in result.groups), game_seeds)
+            for group in result.groups:
+                outcomes = tuple(GameResult(episode.final_observation.floor, episode.final_observation.victory)
+                                 for episode in group.batch.episodes)
+                self.assertEqual(len(outcomes), collector.k)
+                self.assertTrue(all(episode.terminal_reward.group_results == outcomes for episode in group.batch.episodes))
+            self.assertEqual(trainer.training_step, 1)
             self.assertEqual(result.versions, PolicyVersions(1, 1, 1))
             self.assertTrue(all(group.batch.versions == published.versions for group in result.groups))
             for role, model, bias in zip(ModelRole, models, old_biases):

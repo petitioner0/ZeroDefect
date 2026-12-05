@@ -3,8 +3,8 @@
 从仓库根目录运行。游戏版本固定为 v0.114.0，先按 [构建说明](../AGENTS.md) 准备本地游戏资源、Release 引擎和 PyTorch。
 
 ```powershell
-# 只跑一轮、每组两局，验证本地入口
-.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --config game-v0.114.0/python/routed-experiment.toml --group-size 2 --envs 2 --iterations 1 --output out/routed-smoke/latest.pt --log out/routed-smoke/metrics.jsonl
+# 只跑一轮一组、每组两局，验证本地入口
+.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --config game-v0.114.0/python/routed-experiment.toml --groups-per-iteration 1 --group-size 2 --envs 2 --iterations 1 --checkpoint-dir out/routed-smoke --log out/routed-smoke/metrics.jsonl
 
 # 恢复，并额外跑一轮
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --resume out/routed-smoke/latest.pt --iterations 1 --log out/routed-smoke/metrics.jsonl
@@ -12,7 +12,9 @@
 
 ### 建议初始配置
 
-[routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml) 固定游戏版本、角色和随机种子，使用现有模型规模、4 个环境、K=16、每轮 1 组、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat、Resource 和 Map 的默认学习率均为 `3e-4`。每 5 轮对更新后发布的策略跑 8 局独立评估。启动短测可以用上面的 K=2 覆盖，评估周期由 `[evaluation]` 控制。
+默认每轮采样 4 个不同的游戏 Seed，每个 Seed 采满 16 条完整轨迹。所有轨迹共用采样环境池，环境完成一局后继续领取下一局。每组单独计算终局排名，随后合并 64 条轨迹执行一轮 PPO 更新。`envs` 独立控制并行环境数，默认值为 4。
+
+示例配置固定游戏版本、角色和随机种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat、Resource 和 Map 的默认学习率均为 `3e-4`。示例在 A0 训练，每 5 轮用更新后发布的策略跑 20 局独立 A10 评估。评估难度、周期和局数由 `[evaluation]` 控制。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
 
 | TOML 段 | 配置 |
 | --- | --- |
@@ -23,7 +25,8 @@
 | `[ppo.defaults]`、`[ppo.combat]`、`[ppo.resource]`、`[ppo.map]` | 每个模型的 PPO 超参数，包括 `gamma_env` 和 `lambda_env`。旧键 `gamma` 和 `gae_lambda` 仍可读取。 |
 | `[reward]`、`[sil]` | Alpha、可选二元切换阈值，Combat SIL 的 `enable`、回放容量、批大小与年龄。 |
 | `[schedule]`、`[schedule.defaults]`、`[schedule.combat]` 等 | 自动调度暂停、Group 数上限和每个模型的 Plateau 指标与门槛。 |
-| `[runtime]`、`[evaluation]` | 设备、BF16、线程、随机种子、保存间隔、独立评估间隔和固定的评估 Seed。 |
+| `[runtime]`、`[evaluation]` | 设备、BF16、线程、随机种子，以及独立评估的难度、间隔、局数和固定 Seed。 |
+| `[checkpoint]` | 保存根目录、各类检查点路径、归档周期与能力门槛。 |
 
 `[runtime] bf16 = true` 可用于 CPU 或支持原生 BF16 的 CUDA 设备。网络运算使用 autocast，行为对数概率、PPO 比率、KL、熵和价值损失在 FP32 中计算，权重和 Adam 状态保持 FP32。CUDA 下可按相同 Seed tape 测一组 `envs` 和凑批窗口，再根据每模型批大小、吞吐和峰值显存选配置。
 
@@ -31,11 +34,54 @@
 
 自动调度默认关闭。启用某个模型的 `schedule.<model>.enabled` 后，只观察该模型的 PPO 指标。默认观察有效样本足够时的 Value Explained Variance，达到 `patience` 才按 `factor` 衰减，并按 `rollout_growth` 增加下轮需要的完整 Group 数。多个模型同轮衰减时取最大的扩批因子一次。`max_groups_per_iteration` 限制自动扩批。全局胜率用于配置的 Rank-to-Win 切换，实际 Alpha 改变时会重置 Plateau 比较基线，并暂停配置的轮数。
 
-恢复时可用 `--learning-rate combat=0.00015` 单独改学习率，用 `--groups-per-iteration` 改采样量，用 `--pause-auto-lr` 或 `--no-pause-auto-lr` 控制自动调度。`--iterations` 在恢复时表示额外轮数。检查点保存在训练轮边界，包含三套模型与 Adam、Map GNN 权重、有界压缩 SIL 回放、策略版本和优化步数、实际 Alpha、调度状态、交互计数、RNG 及展开后的配置。它校验游戏版本和词表，恢复当前策略后重新创建临时推理缓存。异步批次排列和硬件数值实现会影响跨设备的逐位复现。自回归 Map 模型和混合轨迹采用检查点格式 2，既有格式 1 检查点需要重新训练。
+恢复时沿用检查点中的组数和组大小。每组已有 16 局的旧检查点可用 `--groups-per-iteration 4` 切到每轮 64 局。可用 `--learning-rate combat=0.00015` 单独改学习率，用 `--pause-auto-lr` 或 `--no-pause-auto-lr` 控制自动调度。`--iterations` 在恢复时表示额外轮数。检查点保存在训练轮边界，包含三套模型与 Adam、Map GNN 权重、有界压缩 SIL 回放、策略版本和优化步数、实际 Alpha、调度状态、交互计数、RNG 及展开后的配置。它校验游戏版本和词表，恢复当前策略后重新创建临时推理缓存。异步批次排列和硬件数值实现会影响跨设备的逐位复现。自回归 Map 模型和混合轨迹采用检查点格式 2，既有格式 1 检查点需要重新训练。
+
+### 检查点保存路径
+
+在 TOML 的 `[checkpoint]` 里配置保存位置。`directory` 相对启动目录，其他相对路径以 `directory` 为基准，也可分别填绝对路径。为不同实验使用各自的保存目录。
+
+```toml
+[checkpoint]
+directory = "out/routed"
+latest_path = "latest.pt"
+backup_dir = "backups"
+snapshot_dir = "snapshots"
+best_dir = "."
+milestone_dir = "milestones"
+```
+
+`--checkpoint-dir` 可覆盖根目录。`--output` 可单独指定当前检查点文件，未设置根目录时也用它的父目录作为保存根目录。恢复时沿用检查点记录的路径，支持从任意一份归档恢复并继续更新 `latest.pt`。旧格式 2 文件缺少路径配置时，默认沿用 `--resume` 的文件路径。若从旧归档开始新实验，可用 `--checkpoint-dir` 指向新目录。
+
+| 文件 | 保存时机 | 保留 |
+| --- | --- | --- |
+| `latest.pt` | 每轮 PPO 完成后立即保存。当轮需评估时，评估结束后再写入评估进度。 | 覆盖 |
+| `backups/backup-*.pt` | 距上次备份满 30 分钟后的首个 PPO 更新边界。 | 最近 3 份 |
+| `snapshots/snapshot-*.pt` | 训练交互每跨过 100 万步后保存。 | 最近 5 份 |
+| `best.pt`、`best-*.pt` | 首次完整评估建立基线，此后评估胜率至少提高 5 个百分点时更新。 | 当前最佳和历次晋级版本长期保留 |
+| `milestones/milestone-C*.pt` | 首次达成对应能力条件。 | 每级一份，长期保留 |
+
+备份按墙钟计时，`backup_interval_seconds` 默认 `1800`，初次从启动时开始计时。快照用累计真实训练交互计步，`snapshot_interval_steps` 默认 `1000000`。同一轮跨过多个阈值时，保存这一轮最终权重，并以最后跨过的阈值命名。旧的 `[runtime] checkpoint_every` 可继续读取，`latest.pt` 统一按每轮保存。若在评估中途中断，从该轮检查点恢复会先补评估。
+
+### 能力里程碑
+
+评估固定游戏与策略采样的 Seed，使用当前发布的策略和独立整局。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 可关闭评估。`best_min_win_rate_delta` 默认 `0.05`。
+
+| 里程碑 | 达成条件 |
+| --- | --- |
+| C0 | 首轮采样前的随机初始化权重。 |
+| C1 | 至少 80% 的评估局通过第一幕，以进入第二幕为准。可用 `act1_clear_rate` 调整。 |
+| C2 | 至少 80% 的评估局到达第三幕。可用 `act3_reach_rate` 调整。 |
+| C3 | A10 胜率达到 10%。 |
+| C4 | A10 胜率达到 30%。 |
+| C5 | A10 胜率达到 50%。 |
+| C6 | A10 胜率达到 70%。 |
+| C7 | A10 胜率达到 90%。 |
+
+各级独立判断，同一次评估达到多个门槛会同时归档。评估胜率和到达率按该次完整评估的样本计算，评估结果随晋级检查点保存。
 
 ### 日志
 
-JSONL 记录训练和评估交互量、每模型参数量、学习率、损失、KL、熵、裁剪比例、梯度范数和有效样本数。Explained Variance 比较采样时的旧 Value 与当前 GAE Return，Return 方差为零时记为空。评估用独立 Seed，记录真实终局胜率和楼层分布，未凑齐终局时不写胜率。GPU Hours 是 CUDA 轮次的运行时长，GPU 利用率字段是设备级采样，缺少 CUDA 或遥测依赖时为空。环境进程与 Python 的 CPU 时间、IPC 等待、Python 发包和解码、组批、前向与抽样耗时分别记录。
+JSONL 记录训练和评估交互量、每模型参数量、学习率、损失、KL、熵、裁剪比例、梯度范数和有效样本数。Explained Variance 比较采样时的旧 Value 与当前 GAE Return，Return 方差为零时记为空。评估记录难度、完成局数、胜率、通过第一幕与到达第三幕的比例，以及真实终局楼层分布。未凑齐真实终局时，各比例记为空。GPU Hours 是 CUDA 轮次的运行时长，GPU 利用率字段是设备级采样，缺少 CUDA 或遥测依赖时为空。环境进程与 Python 的 CPU 时间、IPC 等待、Python 发包和解码、组批、前向与抽样耗时分别记录。
 
 ### 短时性能测试
 

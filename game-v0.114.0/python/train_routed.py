@@ -19,26 +19,34 @@ from sts2rl.entity_models import CombatModel, ResourceModel
 from sts2rl.group_rollout import GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyModel
 from sts2rl.plateau import PlateauSchedule
-from sts2rl.routed_experiment import ExperimentConfig, ExperimentProgress, read_experiment, restore_experiment, save_experiment
+from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
+from sts2rl.routed_experiment import ExperimentConfig, ExperimentProgress, read_experiment, restore_experiment
 from sts2rl.routed_rollout import RoutedRolloutCollector, policy_sampling_seeds
 from sts2rl.routed_trainer import RoutedPPOConfig, RoutedPPOTrainer
 
 
 def seeds(rng: Random, count: int) -> list[str]:
-    return [f"{rng.getrandbits(48):012X}" for _ in range(count)]
+    drawn = dict.fromkeys(rng.getrandbits(48) for _ in range(count))
+    while len(drawn) < count:
+        drawn[rng.getrandbits(48)] = None
+    return [f"{seed:012X}" for seed in drawn]
 
 
 def evaluate(config: ExperimentConfig, collector: RoutedRolloutCollector, trainer: RoutedPPOTrainer) -> dict:
     game, spec = config.game, config.evaluation
     rng = Random(spec.seed)
-    requests = [{"mode": "run", "character": game.character, "ascension": game.ascension,
+    ascension = game.ascension if spec.ascension is None else spec.ascension
+    requests = [{"mode": "run", "character": game.character, "ascension": ascension,
                  "game_mode": game.mode, "seed": seed} for seed in seeds(rng, spec.episodes)]
     policies = trainer.policies
     rollout = collector.collect(requests, policies, policy_seeds=policy_sampling_seeds(spec.episodes, rng.getrandbits(32)))
     finals = [episode.final_observation for episode in rollout.episodes
               if episode.termination == "game_over" and episode.final_observation is not None]
+    complete = len(finals) == spec.episodes
     return {"versions": asdict(policies.versions), "complete": len(finals), "requested": spec.episodes,
-            "win_rate": sum(obs.victory for obs in finals) / len(finals) if len(finals) == spec.episodes else None,
+            "ascension": ascension, "win_rate": sum(obs.victory for obs in finals) / len(finals) if complete else None,
+            "act1_clear_rate": sum(obs.act >= 1 or obs.victory for obs in finals) / len(finals) if complete else None,
+            "act3_reach_rate": sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals) if complete else None,
             "floor_distribution": dict(Counter(obs.floor for obs in finals)),
             "interactions": collector.profile.interactions}
 
@@ -59,7 +67,8 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, required=True, help="Number of additional training rounds")
     parser.add_argument("--config", type=Path, help="Unified experiment TOML")
     parser.add_argument("--resume", type=Path, help="Resume from a routed experiment checkpoint")
-    parser.add_argument("--output", type=Path, help="Output checkpoint, defaults to --resume when resuming")
+    parser.add_argument("--output", type=Path, help="Override the latest checkpoint file")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Override the checkpoint root directory")
     parser.add_argument("--log", type=Path, help="Append per-round metrics to a JSONL file")
     parser.add_argument("--ppo-config", type=Path, help="Legacy PPO-only TOML override for a fresh run")
     parser.add_argument("--learning-rate", action="append", default=[], metavar="ROLE=RATE")
@@ -75,11 +84,8 @@ def main() -> None:
     parser.add_argument("--reward-alpha", type=float)
     parser.add_argument("--binary-win-rate-threshold", type=float)
     args = parser.parse_args()
-    output = args.output or args.resume
-    if args.iterations < 1 or output is None:
-        parser.error("需要正的 --iterations，以及 --output 或 --resume")
-    if args.log and args.log.resolve() == output.resolve():
-        parser.error("日志和检查点需要不同的文件路径")
+    if args.iterations < 1:
+        parser.error("--iterations 必须为正数")
     if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.ascension,
                                                    args.group_size, args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
         parser.error("恢复时从检查点读取游戏、模型、种子、组大小和目标配置")
@@ -89,7 +95,13 @@ def main() -> None:
     state = read_experiment(args.resume) if args.resume else None
     config = (ExperimentConfig.from_dict(state["experiment_config"]) if state else
               ExperimentConfig.from_toml(args.config) if args.config else ExperimentConfig())
+    try:
+        checkpoint_config = resolve_checkpoints(config.checkpoint, directory=args.checkpoint_dir,
+                                                output=args.output, resume=args.resume)
+    except ValueError as error:
+        parser.error(str(error))
     config = replace(config,
+                     checkpoint=checkpoint_config,
                      game=replace(config.game, **{name: getattr(args, name) for name in ("character", "ascension")
                                                    if getattr(args, name) is not None}),
                      rollout=replace(config.rollout, **{name: getattr(args, name) for name in ("envs", "group_size", "groups_per_iteration")
@@ -142,11 +154,29 @@ def main() -> None:
         collector = GroupRolloutCollector(env, k=config.rollout.group_size, reward_config=config.reward,
                                           options=rollout_options, game_mode=config.game.mode)
         evaluator = RoutedRolloutCollector(env, rollout_options)
-        for index in range(args.iterations):
+        try:
+            checkpoints = RoutedCheckpointStore(config, trainer, schedule, progress, rng, vocabulary_hash, log=args.log)
+        except ValueError as error:
+            parser.error(str(error))
+        checkpoints.save_initial()
+
+        def run_evaluation() -> tuple[dict, float, float]:
+            started, cpu_started = perf_counter(), process_time()
+            result = evaluate(config, evaluator, trainer)
+            elapsed, cpu_elapsed = perf_counter() - started, process_time() - cpu_started
+            if device.type == "cuda":
+                progress.gpu_hours += elapsed / 3600
+            checkpoints.save_evaluation(result)
+            return result, elapsed, cpu_elapsed
+
+        if progress.evaluation_pending:
+            run_evaluation()
+        for _ in range(args.iterations):
             started, cpu_started = perf_counter(), process_time()
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             groups_used = schedule.groups_per_iteration
+            previous_steps = trainer.environment_interactions
             result = trainer.run_iteration(collector, seeds(rng, groups_used), character=config.game.character,
                                            ascension=config.game.ascension, policy_seed=rng.getrandbits(32),
                                            observed_win_rate=progress.observed_win_rate)
@@ -154,17 +184,18 @@ def main() -> None:
             progress.observed_win_rate = result.win_rate
             progress.reward_alpha = result.groups[0].batch.episodes[0].terminal_reward.alpha
             changes = schedule.step(trainer, result.stats, alpha=progress.reward_alpha)
-            evaluation = None
             every = config.evaluation.every_iterations
-            if every and trainer.training_step % every == 0:
-                evaluation = evaluate(config, evaluator, trainer)
-                progress.evaluation_interactions += evaluation["interactions"]
-            elapsed = perf_counter() - started
-            cpu_cores = (process_time() - cpu_started) / elapsed
+            progress.evaluation_pending = bool(every and trainer.training_step % every == 0)
+            elapsed, cpu_elapsed = perf_counter() - started, process_time() - cpu_started
             if device.type == "cuda":
                 progress.gpu_hours += elapsed / 3600
-            if trainer.training_step % config.runtime.checkpoint_every == 0 or index + 1 == args.iterations:
-                save_experiment(output, config, trainer, schedule, progress, rng, vocabulary_hash)
+            checkpoints.save_iteration(previous_steps)
+            evaluation = None
+            if progress.evaluation_pending:
+                evaluation, evaluation_elapsed, evaluation_cpu_elapsed = run_evaluation()
+                elapsed += evaluation_elapsed
+                cpu_elapsed += evaluation_cpu_elapsed
+            cpu_cores = cpu_elapsed / elapsed
 
             line = json.dumps({"iteration": trainer.training_step, "versions": asdict(result.versions),
                                "training_interactions": trainer.environment_interactions,

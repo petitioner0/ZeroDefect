@@ -1,15 +1,22 @@
-"""Check per-model scheduling, reward transitions, and experiment config round trips."""
+"""Check routed experiment scheduling, configuration, and checkpoint policies."""
 from dataclasses import asdict
 from pathlib import Path
+from random import Random
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from sts2rl.decision_router import ModelRole
 from sts2rl.plateau import PlateauConfig, PlateauSchedule, ScheduleConfig
-from sts2rl.routed_experiment import ExperimentConfig
+from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
+from sts2rl.routed_experiment import CheckpointConfig, ExperimentConfig, ExperimentProgress, read_experiment
+from sts2rl.routed_rollout import PolicyVersions
 from sts2rl.routed_trainer import PPOStats
+from train_routed import evaluate
 
 
 class Rates:
@@ -24,6 +31,12 @@ class Rates:
 
 
 class ExperimentTest(unittest.TestCase):
+    def test_default_training_batch(self) -> None:
+        example = Path(__file__).resolve().parents[1] / "python" / "routed-experiment.toml"
+        for config in (ExperimentConfig(), ExperimentConfig.from_toml(example)):
+            self.assertEqual(config.rollout.groups_per_iteration, 4)
+            self.assertEqual(config.rollout.group_size, 16)
+
     def test_role_plateaus_and_alpha_pause_survive_restore(self) -> None:
         combat, resource, map_role = ModelRole
         role_config = PlateauConfig(enabled=True, patience=2, min_effective_samples=4)
@@ -64,6 +77,9 @@ class ExperimentTest(unittest.TestCase):
             "sil": {"enable": False, "buffer_capacity": 128},
             "schedule": {"map": {"enabled": True}},
             "reward": {"alpha": .2},
+            "runtime": {"checkpoint_every": 4},
+            "evaluation": {"ascension": 10},
+            "checkpoint": {"directory": "out/run", "milestone_dir": "achievements"},
         })
         self.assertFalse(config.models.combat.strategic_path_conditioning)
         self.assertFalse(config.models.map.use_gnn)
@@ -73,7 +89,125 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual(config.ppo.resource.gamma, .99)
         self.assertEqual(config.ppo.virtual_value_loss_weight, .25)
         self.assertFalse(config.ppo.sil.enabled)
+        self.assertEqual(config.evaluation.ascension, 10)
+        self.assertEqual(config.checkpoint.milestone_dir, "achievements")
         self.assertEqual(config, ExperimentConfig.from_dict(asdict(config)))
+
+
+class CheckpointTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = ExperimentConfig(checkpoint=CheckpointConfig(
+            directory=str(self.root), latest_path="active/current.pt", backup_dir="copies",
+            backup_interval_seconds=10, snapshot_interval_steps=100))
+        self.trainer = SimpleNamespace(training_step=0, environment_interactions=0, state_dict=lambda: {
+            "training_step": self.trainer.training_step, "environment_interactions": self.trainer.environment_interactions,
+        })
+        self.progress = ExperimentProgress()
+        self.schedule = PlateauSchedule(self.config.schedule, 1)
+        self.store = self.make_store(self.progress)
+
+    def make_store(self, progress: ExperimentProgress) -> RoutedCheckpointStore:
+        with patch("sts2rl.routed_checkpoint.time", return_value=100):
+            return RoutedCheckpointStore(self.config, self.trainer, self.schedule, progress, Random(17), "test")
+
+    def save_round(self, steps: int, now: int) -> None:
+        previous = self.trainer.environment_interactions
+        self.trainer.environment_interactions = steps
+        self.trainer.training_step += 1
+        with patch("sts2rl.routed_checkpoint.time", return_value=now):
+            self.store.save_iteration(previous)
+
+    def test_cadence_retention_and_checkpoint_paths(self) -> None:
+        self.store.save_initial()
+        self.assertEqual(read_experiment(self.store.milestones[0])["training_step"], 0)
+        self.save_round(99, 109)
+        self.assertEqual(read_experiment(self.store.latest)["training_step"], 1)
+        self.assertFalse(self.store.backups.exists())
+        self.assertFalse(self.store.snapshots.exists())
+        self.save_round(101, 110)
+        self.assertEqual(read_experiment(self.store.snapshots / "snapshot-000000000100.pt")["environment_interactions"], 101)
+        self.assertEqual(len(list(self.store.backups.glob("*.pt"))), 1)
+        self.progress = ExperimentProgress(**read_experiment(self.store.latest)["progress"])
+        self.store = self.make_store(self.progress)
+        self.save_round(102, 119)
+        self.assertEqual(len(list(self.store.backups.glob("*.pt"))), 1)
+        self.store.backups.joinpath("backup-manual.pt").touch()
+        for bucket in range(2, 8):
+            self.save_round(bucket * 100, 100 + bucket * 10)
+        self.assertEqual(sorted(p.name for p in self.store.backups.glob("backup-[0-9]*.pt")),
+                         [f"backup-{stamp * 1_000_000_000}.pt" for stamp in (150, 160, 170)])
+        self.assertTrue(self.store.backups.joinpath("backup-manual.pt").exists())
+        self.assertEqual(sorted(p.name for p in self.store.snapshots.glob("*.pt")),
+                         [f"snapshot-{steps:012d}.pt" for steps in range(300, 800, 100)])
+        self.assertEqual(read_experiment(self.store.latest)["environment_interactions"], 700)
+        self.assertEqual(read_experiment(self.store.milestones[0])["training_step"], 0)
+        relocated = resolve_checkpoints(self.config.checkpoint, directory=self.root / "relocated", output=None,
+                                        resume=self.store.snapshots / "snapshot-000000000700.pt")
+        self.assertEqual(Path(relocated.directory), self.root / "relocated")
+        self.assertEqual(Path(relocated.latest_path), Path("active/current.pt"))
+        legacy = resolve_checkpoints(CheckpointConfig(), directory=None, output=None, resume=self.root / "old.pt")
+        self.assertEqual(legacy.latest_path, "old.pt")
+
+    def test_best_and_first_milestones_require_a_complete_independent_evaluation(self) -> None:
+        self.store.save_initial()
+        scores = {"win_rate": .5, "act1_clear_rate": .8, "act3_reach_rate": .8, "ascension": 9,
+                  "complete": 100, "requested": 100, "interactions": 50}
+        self.progress.evaluation_pending = True
+        self.save_round(10, 101)
+        self.assertTrue(read_experiment(self.store.latest)["progress"]["evaluation_pending"])
+        self.store.save_evaluation(scores | {"complete": 99})
+        self.assertFalse(self.store.best.exists())
+        self.assertFalse(self.store.milestones[1].exists())
+        self.store.save_evaluation(scores)
+        baseline = read_experiment(self.store.latest)
+        self.assertFalse(baseline["progress"]["evaluation_pending"])
+        self.assertEqual(baseline["progress"]["evaluation_interactions"], 100)
+        self.assertEqual(self.store.best.read_bytes(), self.store.latest.read_bytes())
+        self.assertTrue(self.store.milestones[1].exists())
+        self.assertTrue(self.store.milestones[2].exists())
+        self.assertFalse(self.store.milestones[3].exists())
+
+        self.save_round(20, 102)
+        self.store.save_evaluation(scores | {"win_rate": .53, "ascension": 10})
+        self.assertEqual(read_experiment(self.store.best)["training_step"], 1)
+        self.assertEqual(read_experiment(self.store.milestones[5])["training_step"], 2)
+        self.assertFalse(self.store.milestones[6].exists())
+        self.store.save_evaluation(scores | {"win_rate": .55, "ascension": 10})
+        self.assertEqual(read_experiment(self.store.best)["training_step"], 2)
+        self.save_round(30, 103)
+        self.store.save_evaluation(scores | {"win_rate": .9, "ascension": 10})
+        self.assertTrue(all(path.exists() for path in self.store.milestones))
+        self.assertEqual(read_experiment(self.store.milestones[1])["training_step"], 1)
+        self.assertEqual(read_experiment(self.store.milestones[3])["training_step"], 2)
+        highest = read_experiment(self.store.milestones[7])
+        self.assertEqual(highest["training_step"], 3)
+        self.assertEqual(highest["progress"]["last_evaluation"]["win_rate"], .9)
+        self.assertEqual(len(list(self.store.best.parent.glob("best-*.pt"))), 3)
+        restored = ExperimentProgress(**baseline["progress"])
+        resumed = self.make_store(restored)
+        resumed.save_evaluation(scores | {"win_rate": .7, "ascension": 10})
+        self.assertEqual(read_experiment(resumed.best)["progress"]["best_win_rate"], .9)
+
+    def test_evaluation_reports_act_reach_at_its_own_ascension(self) -> None:
+        config = ExperimentConfig.from_dict({"game": {"ascension": 0}, "evaluation": {"episodes": 4, "ascension": 10}})
+        trainer = SimpleNamespace(policies=SimpleNamespace(versions=PolicyVersions(1, 1, 1)))
+        episodes = [SimpleNamespace(termination="game_over", final_observation=SimpleNamespace(
+            act=act, victory=victory, floor=1)) for act, victory in ((0, False), (1, False), (2, False), (2, True))]
+
+        def collect(requests, policies, *, policy_seeds):
+            self.assertEqual([request["ascension"] for request in requests], [10] * 4)
+            self.assertEqual(len(set(policy_seeds)), 4)
+            return SimpleNamespace(episodes=episodes)
+
+        collector = SimpleNamespace(collect=collect, profile=SimpleNamespace(interactions=100))
+        outcome = evaluate(config, collector, trainer)
+        self.assertEqual((outcome["win_rate"], outcome["act1_clear_rate"], outcome["act3_reach_rate"]), (.25, .75, .5))
+        episodes[-1].termination = "stuck"
+        outcome = evaluate(config, collector, trainer)
+        self.assertEqual((outcome["win_rate"], outcome["act1_clear_rate"], outcome["act3_reach_rate"]), (None, None, None))
 
 
 if __name__ == "__main__":

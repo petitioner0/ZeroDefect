@@ -6,6 +6,7 @@ import random
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -61,7 +62,7 @@ class ModelsConfig:
 class ExperimentRolloutConfig:
     envs: int = 4
     group_size: int = 16
-    groups_per_iteration: int = 1
+    groups_per_iteration: int = 4
     infer_wait_ms: float = 0.0
     max_inference_batch: int = 64
     compact_observations: bool = True
@@ -80,22 +81,47 @@ class RuntimeConfig:
     device: str = "cpu"
     threads: int = 1
     bf16: bool = False
-    checkpoint_every: int = 1
 
     def __post_init__(self) -> None:
-        if self.threads < 1 or self.checkpoint_every < 1:
-            raise ValueError("线程数和检查点间隔必须为正数")
+        if self.threads < 1:
+            raise ValueError("线程数必须为正数")
 
 
 @dataclass(frozen=True)
 class EvaluationConfig:
-    every_iterations: int = 0
+    every_iterations: int = 5
     episodes: int = 8
     seed: int = 24113
+    ascension: int | None = None
 
     def __post_init__(self) -> None:
         if self.every_iterations < 0 or self.episodes < 1:
             raise ValueError("评估间隔必须非负，局数必须为正数")
+        if self.ascension is not None and (type(self.ascension) is not int or not 0 <= self.ascension <= 10):
+            raise ValueError("evaluation.ascension 必须为 0 到 10 的整数")
+
+
+@dataclass(frozen=True)
+class CheckpointConfig:
+    directory: str | None = None
+    latest_path: str | None = None
+    backup_dir: str = "backups"
+    snapshot_dir: str = "snapshots"
+    best_dir: str = "."
+    milestone_dir: str = "milestones"
+    backup_interval_seconds: int = 30 * 60
+    snapshot_interval_steps: int = 1_000_000
+    best_min_win_rate_delta: float = 0.05
+    act1_clear_rate: float = 0.80
+    act3_reach_rate: float = 0.80
+
+    def __post_init__(self) -> None:
+        if not all(type(interval) is int and interval > 0
+                   for interval in (self.backup_interval_seconds, self.snapshot_interval_steps)):
+            raise ValueError("备份秒数和快照步数必须为正整数")
+        if not all(0 < fraction <= 1 for fraction in
+                   (self.best_min_win_rate_delta, self.act1_clear_rate, self.act3_reach_rate)):
+            raise ValueError("检查点胜率提升和到达率阈值必须在 (0, 1] 内")
 
 
 @dataclass(frozen=True)
@@ -108,6 +134,7 @@ class ExperimentConfig:
     schedule: ScheduleConfig = ScheduleConfig()
     runtime: RuntimeConfig = RuntimeConfig()
     evaluation: EvaluationConfig = EvaluationConfig()
+    checkpoint: CheckpointConfig = CheckpointConfig()
 
     @classmethod
     def from_dict(cls, raw: dict) -> ExperimentConfig:
@@ -115,11 +142,13 @@ class ExperimentConfig:
         ppo = dict(values.pop("ppo", {}))
         if "sil" in values:
             ppo["sil"] = ppo.get("sil", {}) | values.pop("sil")
+        runtime = dict(values.pop("runtime", {}))
+        runtime.pop("checkpoint_every", None)  # Legacy TOMLs and schema 2 checkpoints.
         return cls(game=GameConfig(**values.pop("game", {})), models=ModelsConfig.from_dict(values.pop("models", {})),
                    rollout=ExperimentRolloutConfig(**values.pop("rollout", {})), ppo=RoutedPPOConfig.from_dict(ppo),
                    reward=TerminalRewardConfig(**values.pop("reward", {})), schedule=ScheduleConfig.from_dict(values.pop("schedule", {})),
-                   runtime=RuntimeConfig(**values.pop("runtime", {})), evaluation=EvaluationConfig(**values.pop("evaluation", {})),
-                   **values)
+                   runtime=RuntimeConfig(**runtime), evaluation=EvaluationConfig(**values.pop("evaluation", {})),
+                   checkpoint=CheckpointConfig(**values.pop("checkpoint", {})), **values)
 
     @classmethod
     def from_toml(cls, path: Path) -> ExperimentConfig:
@@ -133,6 +162,10 @@ class ExperimentProgress:
     reward_alpha: float | None = None
     evaluation_interactions: int = 0
     gpu_hours: float = 0.0
+    last_backup_at: float | None = None
+    best_win_rate: float | None = None
+    evaluation_pending: bool = False
+    last_evaluation: dict | None = None
 
 
 def save_experiment(path: Path, config: ExperimentConfig, trainer: RoutedPPOTrainer, schedule: PlateauSchedule,
@@ -145,12 +178,21 @@ def save_experiment(path: Path, config: ExperimentConfig, trainer: RoutedPPOTrai
                                    "scheduler": schedule.state_dict(), "progress": asdict(progress),
                                    "reward_alpha": progress.reward_alpha, "rng_state": rng_state,
                                    "vocabulary_hash": vocabulary_hash}
+    _atomic_write(path, lambda file: torch.save(state, file))
+
+
+def copy_experiment(source: Path, destination: Path) -> None:
+    with source.open("rb") as checkpoint:
+        _atomic_write(destination, lambda file: copyfileobj(checkpoint, file))
+
+
+def _atomic_write(path: Path, write) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as file:
             temp = Path(file.name)
-            torch.save(state, file)
+            write(file)
         os.replace(temp, path)
     finally:
         if temp is not None:

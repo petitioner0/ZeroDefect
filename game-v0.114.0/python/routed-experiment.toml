@@ -28,7 +28,7 @@ topology_cache_size = 128
 [rollout]
 envs = 4
 group_size = 16
-groups_per_iteration = 1
+groups_per_iteration = 4
 infer_wait_ms = 0.25
 max_inference_batch = 64
 compact_observations = true
@@ -89,9 +89,17 @@ device = "cpu"
 threads = 1
 bf16 = false
 seed = 175
-checkpoint_every = 1
 
 [evaluation]
 every_iterations = 5
-episodes = 8
+episodes = 20
 seed = 24113
+ascension = 10
+
+[checkpoint]
+directory = "out/routed"
+backup_interval_seconds = 1800
+snapshot_interval_steps = 1000000
+best_min_win_rate_delta = 0.05
+act1_clear_rate = 0.80
+act3_reach_rate = 0.80
