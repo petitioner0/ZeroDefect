@@ -8,7 +8,7 @@ using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 namespace Sts2Headless;
 
 /// <summary>
-/// 对拍用的规范化战斗状态（{"op":"state"}，Rust引擎方案.md 的 M0）：只读，不走一步、不改局面。
+/// 通过 {"op":"state"} 只读导出规范化战斗状态。
 /// 输出玩家（血量、格挡、能量、能力、充能球、药水、遗物）、四个牌堆的有序牌（抽牌堆按真实顺序，0 为顶部）、
 /// 敌人（血量、格挡、能力、当前招式与意图），以及当前决策的候选（规范形式，Python 对拍脚本与 Rust 端的候选对应）。
 /// 名字一律用游戏的条目 ID（如 STRIKE_DEFECT），由对拍脚本统一规范化。

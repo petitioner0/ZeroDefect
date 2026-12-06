@@ -52,7 +52,7 @@ class Trajectory:
                  "elite_fights", "elite_pots", "boss_pots", "ancient", "cards", "req", "cb_log", "forced", "anc", "seg0", "stage2",
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
-                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv")
+                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "fight0", "nv")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
@@ -62,9 +62,7 @@ class Trajectory:
         self.logp_mu = []   # 每一步实际出手的概率（含强制探索，explore_logmu）的对数；logp 为策略自己的概率，只用来算 KL
         self.forced = []    # 每一步是否被强制探索改过（explore_probs）：这些步是离策略的，学习端特殊处理
         self.nv = []        # 运气校正（config.luck_cv）：这一步之后“平均运气下”的下一步价值 V̄，没算的为 nan；学习端算 δ 时代替真实下一步的价值
-        self.det = []       # 每一步是不是照部署方式确定性出手的（search_collect_rooms 的战斗：不犹豫取最大、犹豫时搜索；学习端不进策略梯度）
-        self.srch_ctx = None    # search_collect：当前战斗的上下文（第三幕第一个 Boss、开打层数），整局搜索的路上奖励要用
-        self.srch_b3 = 0        # search_collect：这一局已开打的第三幕 Boss 场数
+        self.det = []       # 确定性贪心步不参与策略梯度
         self.anc = []       # 每一步是不是古神三选一的界面（只用于统计，决策记录 202）
         self.vers = []      # 每一步实际用的权重版本：长局跨好几个版本，学习端按步判断是否过旧
         self.tape = None    # 抽中另存回放的整局：每步的 replay.describe（config.run_replay_frac，决策记录 236）
@@ -134,9 +132,8 @@ _STOP = None
 def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
     global _STOP
     _STOP = stop_event
-    # 采集进程（连同之后创建的线程和引擎子进程，nice 按线程继承）让学习进程优先用 CPU：
-    # 4090 机上 CPU 被 256 个引擎占满时，学习一次从 3.05 秒降到 2.89 秒，训练吞吐 +6.5%（2026-10-26 实测）
-    if cfg.actor_nice:
+    # 在支持 nice 的系统上让学习进程优先使用 CPU。
+    if cfg.actor_nice and hasattr(os, "nice"):
         try:
             os.nice(cfg.actor_nice)
         except OSError:
@@ -648,11 +645,6 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     if co is not None:
         co["mod"].to(device)
     det_rooms = {r for r in cfg.det_greedy_rooms.split(",") if r}     # 整局里按贪心确定性出手的房间（det），默认空
-    srch = None     # 采集端用搜索出手（2026-11-17，局外适应搜索战斗，sts2rl/actor_search.py）；默认关
-    if cfg.search_collect_rooms:
-        from .actor_search import ActorSearch
-        srch = ActorSearch(cfg, net, device, rank, version)
-        print(f"采集进程 {rank}：{cfg.search_collect_rooms} 的战斗照部署方式出手（犹豫时 {cfg.search_collect_sims} 次模拟的树搜索）", flush=True)
 
     n = cfg.envs_per_actor
     n_run = int(round(n * cfg.run_fraction))
@@ -674,7 +666,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             chain.update(mtime=mt, items=items, w=w / w.sum())
             print(f"采集进程 {rank} 读入专项题目 {len(items)} 道", flush=True)
     # 引擎的标准错误（卡住原因、异常堆栈）写到运行目录，便于事后查
-    env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine)
+    env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"))
     trajs: list[Trajectory | None] = [None] * n
     ready_obs: dict[int, object] = {}
     # 运气校正（config.luck_cv）：在途的推演 {引擎下标: 状态}；推演都回来、真实那一步也回来的，等下一次凑批时一起算价值
@@ -794,10 +786,6 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             c = o.extra["combat"]
             t.room, t.cb_hp, t.cb_max = c["room"], o.hp, o.max_hp
             t.fight0 = len(t.obs)
-            if srch is not None:
-                b3 = c["room"] == "Boss" and int(c.get("act", -1)) == 2
-                t.srch_b3 += int(b3)
-                t.srch_ctx = {"boss3_first": b3 and t.srch_b3 == 1, "floor0": int(o.floor)}
             if t.room == "Elite":
                 t.elite_fights += 1
             elif t.room == "Boss":
@@ -1038,26 +1026,20 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                             acts[k], logp[k], forced[k] = ex[1], lsm[k, ex[1]], True
                             tr.choices["EXPLORE:combat:" + ex[0]] += 1
                         logp_mu[k] = combat_explore_logmu(pi_k, int(acts[k]), spec)
-                # 胜率势能（决策记录 189）：整局的每一步算特征，抽样留作胜率模型的训练样本；有模型、系数大于 0 时算势能
                 det = np.zeros(len(ids), bool)
-                if srch is not None or det_rooms:     # 照部署方式出手（覆盖采样与战斗定向探索），记为 det：search_collect_rooms 做搜索，det_greedy_rooms 只取最大
+                if det_rooms:
                     pr_all = None
                     for k, i in enumerate(ids):
                         tr = trajs[i]
-                        if tr.mode != MODE_RUN or not obs[k].in_combat:
-                            continue
-                        use_s = srch is not None and srch.wants(tr, obs[k])
-                        if not use_s and tr.room not in det_rooms:
+                        if tr.mode != MODE_RUN or not obs[k].in_combat or tr.room not in det_rooms:
                             continue
                         if pr_all is None:
                             pr_all = torch.softmax(logits.float(), -1).double().cpu().numpy()
                         nk = int(obs[k].num_actions)
-                        a_k, did = srch.decide(tr, obs[k], pr_all[k, :nk], version) if use_s else (int(np.argmax(pr_all[k, :nk])), False)
+                        a_k = int(np.argmax(pr_all[k, :nk]))
                         acts[k] = a_k; logp[k] = float(np.log(max(pr_all[k, a_k], 1e-30))); logp_mu[k] = logp[k]; forced[k] = False; det[k] = True
                         tr.choices["SEARCH:det"] += 1
-                        if did:
-                            tr.choices["SEARCH:searched"] += 1
-                            tr.choices["SEARCH:changed"] += int(a_k != int(np.argmax(pr_all[k, :nk])))
+                # 整局中抽样记录胜率模型的训练数据，启用塑形时计算胜率势能。
                 wp_phi, pg_phi = {}, {}
                 if cfg.wp_shaping > 0 or prog_on:
                     run_k = []
@@ -1261,8 +1243,6 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     progress, shaping = p, sh
     finally:
         env.close()
-        if srch is not None:
-            srch.close()
         if value_probe:
             value_probe.writer.close()
 
@@ -1340,7 +1320,7 @@ def combat_aux_labels(obs: list, after) -> tuple[np.ndarray, np.ndarray, np.ndar
 
 
 def _enemy_left(o) -> float:
-    """活着的敌人剩余生命占最大生命的比例（同 tools/sim_pimc.enemy_left）；没有敌人记录时为 0。"""
+    """活着的敌人剩余生命占最大生命的比例。没有敌人记录时为 0。"""
     ti, tf = getattr(o, "tok_ints", None), getattr(o, "tok_feats", None)
     if ti is None or tf is None or not len(ti):
         return 0.0

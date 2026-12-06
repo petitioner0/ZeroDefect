@@ -3,7 +3,7 @@ using System.Diagnostics;
 namespace Sts2Headless;
 
 /// <summary>
-/// 局面复制的进程内自检（`dotnet Sts2Headless.dll clone-test 子命令 ...`，局面复制.md 第四节）。
+/// 局面复制的进程内自检（见局面复制.md 的验证说明）。
 ///   census   [combat|run] [局数]          对象图规模：拍快照记了多少对象、按类型与程序集分布、静态根、拍与恢复的耗时
 ///   roundtrip [combat|run] [局数] [步数]   往返：随机走到随机一步拍快照 → 随机走若干步记帧（一半先 reseed）→ 恢复 → 同样的动作再走一遍，逐字节比帧；
 ///                                          再恢复一次比根帧。同一进程里头部也该完全相同（头部 12、14 是静态字段，一并恢复）

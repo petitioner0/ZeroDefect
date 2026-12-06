@@ -319,7 +319,7 @@ class PolicyValueNet(nn.Module):
             nn.init.normal_(self.kind_x.weight, std=0.02)
         self.register_buffer("path_positions", relative_position_weights(cfg.strategic_path_length, d), persistent=False)
         _features.ATTEND = cfg.macro_attend
-        # 学习端提速（2026-10-27，决策记录 144；离线测速见 tools/learner_bench.py、决策记录 141）：fast=True 时注意力改为“打包变长”
+        # fast=True 时使用打包变长注意力。
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
         # （反向是 index_add，不走按下标排序的 indexing_backward）。与原实现数学等价（fp32 下输出差约 1e-5），只在显卡上生效。
         # 不是参数，不进检查点；学习进程按 cfg.learner_fast 打开，采集、评测仍用原实现
@@ -579,7 +579,7 @@ class PolicyValueNet(nn.Module):
         return logits, value, self.phi_mlp(g).squeeze(-1), extra
 
     def forward_infer(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """推理专用的前向（搜索、评测；2026-11-16，tools/pimc_infer.py）：只算策略对数几率与价值，与 forward 的这两项逐位相同。
+        """仅计算策略对数几率与价值，结果与 forward 的对应输出一致。
         不算牌组打分、战斗辅助头这些只给学习端的输出；分类价值头只在 hl_beta 不为 0 时算（为 0 时 value + 0 ×（v_hl − value）就是 value）。
         hl_beta 是否为 0 由 infer_ready() 读一次记下（显卡上每次读要等显卡）；没调过 infer_ready 时照常算分类头。"""
         rec = self._recycle(b) if self.cfg.recycle else None
@@ -836,8 +836,7 @@ CO_POT_SLOTS = 5    # 药水输出按帧里的先后最多看 5 瓶
 class CombatOutcomeHeads(nn.Module):
     """跳过稳赢战斗的结果头（reports/跳过稳赢战斗方案.md）：从开战第一帧的主干全局表示 g 预测
     赢下这场后的战后血量分布（HL-Gauss，CO_BINS 格）与每瓶药水用掉的概率。不属于 PolicyValueNet：单独的参数、单独的优化器，
-    读 g 与药水嵌入的 detach 副本，不往主干回传梯度，对策略与价值的学习没有影响。结构与 tools/combat_model.py 的冻结主干模型的两个头相同，
-    可以直接用它训好的头作初值（config.co_init）。"""
+    读 g 与药水嵌入的 detach 副本，梯度仅用于更新结果头。已有兼容结果头可通过 config.co_init 载入。"""
 
     def __init__(self, d: int):
         super().__init__()

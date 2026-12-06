@@ -5,6 +5,6 @@ obj/
 __pycache__/
 *.pyc
 out/
-# downloaded network files (they are release assets; see weights/README.md)
+# local model weights
 weights/files*/
 weights/teachers/

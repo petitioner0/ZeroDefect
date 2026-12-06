@@ -4,7 +4,7 @@ using MegaCrit.Sts2.Core.Models;
 namespace Sts2Headless;
 
 /// <summary>
-/// 游戏更新后的自检（`dotnet Sts2Headless.dll selfcheck [每个角色的整局数] [--all]`，引擎模块与游戏更新适配.md 第四节）。
+/// 检查版本兼容性、词表和观测编码（`dotnet Sts2Headless.dll selfcheck [每个角色的整局数] [--all]`）。
 /// 一次查全引擎对游戏的依赖，有问题时退出码为 1：
 ///   1. 补丁目标、私有成员（GameCompat 登记的每一处）：启动时以自检模式装补丁（找不到的记下来继续），再把引擎里所有类型的静态初始化跑一遍（反射字段都在那里）；
 ///   2. 按名字写的内容表：OrbChannels 的卡牌类名、MoveGains 的（怪物，招式 ID）；格式 29 的 MoveGains29、MoveDebuffs29、睡眠类醒来的招式与分支（Wake29）；

@@ -36,7 +36,6 @@ public static class PerfPatches
         P(nameof(CombatState.Creatures), nameof(CreaturesPrefix));
         P(nameof(CombatState.PlayerCreatures), nameof(PlayerCreaturesPrefix));
         P(nameof(CombatState.Players), nameof(PlayersPrefix));
-        if (Environment.GetEnvironmentVariable("STS2_NO_PERF_HOOKS") == null) HookListenerPool.Install(h);
         SlugifyCache.Install(h);
     }
 
@@ -70,31 +69,15 @@ public static class PerfPatches
 }
 
 /// <summary>
-/// Hook-listener list pooling (2026-11-16, engine speed-up) is NOT included in the public release.
-/// The working version restated two methods of the game's v0.113.1 code (CombatState.IterateHookListeners and
-/// RunState.IterateHookListeners), written against the decompiled game, so that their lists could be pooled. That restated
-/// game code is not ours to publish, so this stub keeps the original game methods: results are unchanged (the pooled version
-/// was checked to give identical observations), only observation encoding is slower. See NOTICE.md.
-/// </summary>
-public static class HookListenerPool
-{
-    public static bool Enabled = false;
-    public static bool FreezeEnabled = false;
-    public static bool Installed => false;
-    internal static void Install(Harmony h) { }
-}
-
-/// <summary>
 /// StringHelper.Slugify 的结果缓存（2026-11-16，引擎提速）。ModelDb.Power&lt;T&gt;() / Card&lt;T&gt;() / Relic&lt;T&gt;() 每次都按类型名重算模型 ID
 /// （ModelDb.GetId → GetCategory、GetEntry → Slugify：三遍正则替换），卡牌的能力数值预览（PowerVar.UpdateCardPreview）、施加能力等处处在调，
 /// 剖析里观测编码有约 7% 花在这里。Slugify 只看输入的字符串（正则替换与 ToUpperInvariant，与文化、局面无关），同样的输入结果相同，
 /// 所以按输入记下结果（线程静态，最多 4096 项；调用处传的都是类型名、枚举名这类有限的字符串）。唯一的差别是同样的输入返回同一个字符串实例，
-/// 游戏按值比较字符串，不受影响。SlugifyCache.Enabled 运行时开关（bench-encode --ab slug 用）。
+/// 游戏按值比较字符串，不受影响。
 /// </summary>
 public static class SlugifyCache
 {
     [ThreadStatic] static Dictionary<string, string>? _cache;
-    public static bool Enabled = true;
 
     internal static void Install(Harmony h)
     {
@@ -105,14 +88,14 @@ public static class SlugifyCache
     static bool Pre(string txt, ref string __result, out bool __state)
     {
         __state = false;
-        if (!Enabled || txt == null) return true;
+        if (txt == null) return true;
         if ((_cache ??= new Dictionary<string, string>()).TryGetValue(txt, out var r)) { __result = r; __state = true; return false; }
         return true;
     }
 
     static void Post(string txt, string __result, bool __state)
     {
-        if (__state || !Enabled || txt == null || __result == null) return;
+        if (__state || txt == null || __result == null) return;
         var c = _cache ??= new Dictionary<string, string>();
         if (c.Count < 4096) c[txt] = __result;
     }

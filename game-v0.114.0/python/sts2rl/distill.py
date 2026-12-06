@@ -1,7 +1,6 @@
 """搜索蒸馏（2026-10-27 起）：把 Boss 战确定化搜索选出的动作当作策略的辅助目标。
 
-标签由 A 上的 tools/distill/label_worker.py 产出（每个搜索过的决策一条：观测、网络原本的选择、搜索的选择），
-经本机中转 tools/distill/relay.py 放进 run_dir/distill/inbox/*.pkl.gz。学习进程每 distill_poll_s 秒收一次，
+从 run_dir/distill/inbox/*.pkl.gz 读取已有标签，每条包含观测、网络原本的选择和搜索的选择。学习进程每 distill_poll_s 秒收一次，
 收进来的文件随即删掉；标签按产出时用的检查点版本计龄，超过 distill_max_age 版或总数超过 distill_cap 时丢最旧的。
 
 每次 PPO 更新之后（与牌组打分头同样的做法）抽 distill_batch 条训练一步：

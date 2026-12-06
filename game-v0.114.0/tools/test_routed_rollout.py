@@ -97,7 +97,15 @@ class RoutedRolloutTest(unittest.TestCase):
         self.assertEqual(truncated.termination, "step_limit")
         self.assertEqual(sum(s.step_type == StepType.ENVIRONMENT for s in truncated.steps), 2)
         self.assertFalse(truncated.steps[-1].terminated)
-        self.assertAlmostEqual(decision_gae(truncated).returns[-1], truncated.bootstrap_value)
+        cutoff_decision = next(step for step in run.steps if step.environment_step == 2)
+        self.assertAlmostEqual(truncated.bootstrap_value, cutoff_decision.old_value, places=5)
+        cutoff_targets = decision_gae(truncated)
+        for role in (ModelRole.RESOURCE, ModelRole.MAP):
+            recorded = truncated.for_model(role)
+            expected = recorded if cutoff_decision.model == role else recorded[:-1]
+            self.assertEqual(tuple(step for chain in cutoff_targets[role] for step in chain.steps), expected)
+            if expected and cutoff_decision.model == role:
+                self.assertAlmostEqual(cutoff_targets[role][-1].returns[-1], truncated.bootstrap_value, places=5)
         self.assertFalse(run.steps[0].strategic_path.valid_mask)
         self.assertTrue(all(step.model == ModelRole.COMBAT and not step.strategic_path.valid_mask for step in combat.steps))
 

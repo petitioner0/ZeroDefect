@@ -1,7 +1,7 @@
 """求解器筛选的 Boss 练习（2026-10-25 起）。
 
 采集进程在整局里打到各幕 Boss 时（第三幕起于 2026-10-26；A10 最后一幕连打两个 Boss，第二个也导出），按时间间隔把开打前的玩家快照导出到 run_dir/solver/pending/（一份一个文件），
-本机用 Combat Solver 模组求解（tools/solver/label_loop.py），把结果追加到 run_dir/solver/labeled.jsonl。
+从 run_dir/solver/labeled.jsonl 读取已有的求解标签。
 求解器知道本场全部随机数，“能赢”只说明这副牌、这个血量在完全信息下有赢法，是上界；它只用来挑练习题，不给模型模仿。
 
 战斗课程的 Boss 名额里，用真实快照的那部分按 solver_share 改从“求解器判定能赢”的局面里抽：
@@ -31,7 +31,7 @@ class SolverPool:
         self.by_id: dict[str, dict] = {}
         self.last_export = [0.0, 0.0, 0.0]
         self.exported = 0
-        # 固定考卷里的局面不拿来练（见 tools/exam_build.py）
+        # 固定评测集里的局面从练习池排除。
         try:
             self.exam_ids = {it["id"] for it in json.loads((Path(cfg.run_dir) / "exam.json").read_text(encoding="utf-8"))["items"]}
         except Exception:

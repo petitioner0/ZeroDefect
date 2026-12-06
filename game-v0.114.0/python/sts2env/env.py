@@ -21,37 +21,21 @@ DEFAULT_DLL = REPO / "engine" / "Sts2Headless" / "bin" / "Release" / "net9.0" / 
 _DOTNET_NAME = "dotnet.exe" if os.name == "nt" else "dotnet"
 _USER_DOTNET = Path.home() / ".dotnet" / _DOTNET_NAME
 DOTNET = _USER_DOTNET if _USER_DOTNET.is_file() else Path(shutil.which(_DOTNET_NAME) or _USER_DOTNET)
-# Rust 引擎（rust-engine/，`sts2-serve frames` 与 C# 的 serve 同协议）；租用机上放 musl 静态版，用 STS2_RUST_BIN 指定
-RUST_BIN = Path(os.environ.get("STS2_RUST_BIN", REPO / "rust-engine" / "target" / "release" / "sts2-serve"))
-ENGINES = ("csharp", "rust")
 
 
 class EngineError(RuntimeError):
     """引擎报告的错误（请求非法或游戏逻辑异常）。进程仍可继续使用。"""
 
 
-def default_engine() -> str:
-    """没有显式指定时用哪个引擎：环境变量 STS2_ENGINE（csharp / rust），默认 C#。"""
-    return os.environ.get("STS2_ENGINE", "csharp")
-
-
 class _Process:
-    def __init__(self, dll: Path, log: Any, engine: str = "csharp"):
-        if engine not in ENGINES:
-            raise ValueError(f"未知引擎 {engine}（可选 {ENGINES}）")
-        if engine == "rust":
-            if not RUST_BIN.is_file():
-                raise FileNotFoundError("当前 v0.114.0 仓库只提供 C# 引擎；Rust 工具需要外部 STS2_RUST_BIN")
-            # Rust 引擎不支持候选文字（labels）、中途开局（act_start）与路线摘要（route_summary），见 frames.rs
-            cmd, env = [str(RUST_BIN), "frames"], None
-        else:
-            if not DOTNET.is_file():
-                raise FileNotFoundError("找不到 dotnet；请安装 .NET 9 并将 dotnet 加入 PATH")
-            if not Path(dll).is_file():
-                raise FileNotFoundError(f"找不到引擎 {dll}；请先构建 Sts2Headless 的 Release 版本")
-            cmd = [str(DOTNET), str(dll), "serve"]
-            env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                       DOTNET_TieredPGO="1")
+    def __init__(self, dll: Path, log: Any):
+        if not DOTNET.is_file():
+            raise FileNotFoundError("找不到 dotnet；请安装 .NET 9 并将 dotnet 加入 PATH")
+        if not Path(dll).is_file():
+            raise FileNotFoundError(f"找不到引擎 {dll}；请先构建 Sts2Headless 的 Release 版本")
+        cmd = [str(DOTNET), str(dll), "serve"]
+        env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1",
+                   DOTNET_TieredPGO="1")
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
 
     def send(self, req: dict) -> None:
@@ -115,9 +99,8 @@ class Sts2Env:
     step(action)：action 为候选下标（0 .. obs.num_actions-1）。
     """
 
-    def __init__(self, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL, engine: str | None = None):
-        self.engine = engine or default_engine()
-        self._proc = _Process(dll, log, self.engine)
+    def __init__(self, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL):
+        self._proc = _Process(dll, log)
         self.labels = labels
 
     def reset_run(self, character: str, ascension: int, seed: str, snapshots: bool = False, *,
@@ -161,7 +144,7 @@ class Sts2Env:
         self._proc.send({"op": "player"})
         return json.loads(self._proc.recv().decode("utf-8"))
 
-    # ---- 局面复制（C# 引擎，engine/Sts2Headless/Engine/Clone/；Rust 引擎不支持，会报 EngineError）。
+    # ---- 局面复制（engine/Sts2Headless/Engine/Clone/）。
     # 训练时在线推演的用法：在决策点 snapshot(0)，每个推演 restore(0, reseed=s, first=a) 后自己走，推完 restore(0) 回到决策点接着走。
     # 示例与自检见 tools/clone/env_fork_demo.py。
 
@@ -205,8 +188,8 @@ class VecEnv:
     """N 个引擎进程。请求先全部发出、再依次读取，各进程并行计算。"""
 
     def __init__(self, n: int, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL,
-                 engine: str | None = None, *, compact: bool = False):
-        self._args = (dll, labels, log, engine or default_engine())
+                 *, compact: bool = False):
+        self._args = (dll, labels, log)
         self.envs = [Sts2Env(*self._args) for _ in range(n)]
         self._pending: set[int] = set()
         self._sel: selectors.BaseSelector | None = None

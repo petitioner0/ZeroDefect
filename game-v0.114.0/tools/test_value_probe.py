@@ -13,7 +13,7 @@ sys.path[:0]=[str(Path(__file__).resolve().parents[1]/'python'),str(Path(__file_
 import numpy as np
 import torch
 torch.set_num_threads(1)
-from sts2env.protocol import Obs, ActionKind, DecisionKind
+from sts2env.protocol import CAND_FEATS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS, TOK_PRIV, Obs, ActionKind, DecisionKind
 from sts2rl.actor import Trajectory, _finish, _steps, send_segment, ancient_rows, explore_spec
 from sts2rl.config import TrainConfig
 from sts2rl.features import Ragged, collate_ragged
@@ -26,12 +26,17 @@ from value_probe_analysis import continuation_summary
 
 
 def observation(macro=True, act=0, floor=1):
-    h=np.zeros(34,np.int32);h[0]=19;h[1]=3 if macro else 1;h[2]=4;h[3]=2;h[11]=not macro
+    h = np.zeros(HEADER_INTS, np.int32)
+    h[0] = FORMAT_VERSION
+    h[1] = DecisionKind.MAP if macro else DecisionKind.COMBAT
+    h[2:4] = 4, 2
+    h[6:8] = act, floor
+    h[11] = not macro
     ti=np.zeros((4,5),np.int32);ti[:,3]=-1;ti[:,0]=[1,2,4,4];ti[:,1]=[1,2,3,4];ti[:,2]=[0,1,7 if macro else 3,7 if macro else 4]
-    tf=np.zeros((4,20),np.float32);tf[0,[0,1,3,4,5,13]]=[act,floor,100,60,75,not macro];tf[1,[0,1,5]]=[60,75,1]
-    tp=np.zeros((4,2),np.float32);tp[0]=[3,4];tp[3,0]=.7
+    tf=np.zeros((4,TOK_FEATS),np.float32);tf[0,[0,1,3,4,5,13]]=[act,floor,100,60,75,not macro];tf[1,[0,1,5]]=[60,75,1]
+    tp = np.zeros((4, TOK_PRIV), np.float32)
     ci=np.array([[7 if macro else 2,2,-1,3,0],[8 if macro else 1,-1,-1,0,0]],np.int32)
-    return Obs(h,ti,tf,tp,ci,np.zeros((2,12),np.float32))
+    return Obs(h, ti, tf, tp, ci, np.zeros((2, CAND_FEATS), np.float32))
 
 
 class ValueProbeTest(unittest.TestCase):

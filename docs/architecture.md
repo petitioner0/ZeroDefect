@@ -1,9 +1,5 @@
 # ZeroDefect v0.114.0 基础设施
 
-## 仓库来源
-
-审计起点为本地 `main` 的 `361e79c`，当时工作区干净并与本地跟踪的 `origin/main` 对齐。上游 `HEAD` 为 `51b6ccba61d181740a040be0d76874a8f72ad544`。按路径比较后，审计前的 `game-v0.114.0/` 子树与上游一致，包含原有的 41 个 Python 文件和 312 个工具目录文件。根目录的 `engine/`、`python/`、`tools/` 及另一版游戏子树已从本地工作树删除。环境、构建和测试所需的上游文件都在现有版本子树中。 [上游 v0.114.0 子树](https://github.com/hmty-CHEN/AlphaDefect-Public/tree/51b6ccba61d181740a040be0d76874a8f72ad544/game-v0.114.0)
-
 ## 无头主机与版本依赖
 
 `engine/Sts2Headless/Sts2Headless.csproj` 是工作树中唯一的 .NET 项目，目标为 `net9.0`。它在构建时引用游戏目录中的 `sts2.dll`、`GodotSharp.dll` 和 `0Harmony.dll`，`GameAssemblies.cs` 在运行时从同一目录解析游戏及其依赖。版本从 `engine/game_version.txt` 读取。构建目录可以用 MSBuild 属性 `Sts2GameDir` 指定，运行时可用 `STS2_GAME_DIR` 覆盖。Release 的运行时配置还记录词表及遗物名单的绝对路径。资源从游戏目录的 `res/` 读取，`VirtualFs.cs` 把 `user://` 映射到用户目录下的 `.local/share/sls2/user`。
@@ -35,13 +31,11 @@ Python reset 和 step 返回项目自有的 `Obs`。终止与卡住状态用 `ob
 - `Vocab.cs` 以 `engine/catalog/vocab.txt` 的行号映射实体和公开意图。词表只追加，编码先查 `aliases.txt`，如 `CARD.TWIN_SHOT` 沿用 `CARD.RAPID_SHOT` 的 ID。候选行和对象引用只在当前帧有效，实体词表 ID 在帧间复用。
 - `catalog/v0.114.0/catalog.json` 提供课程和离线工具用的静态数据。策略与价值网络共用公开状态。路线的候选特征来自有效节点的类型 ID 与相对位置。
 
-## 采样、训练与评测
+## 训练与评测入口
 
-入口为 `python/train_defect.py`，配置在 `sts2rl/config.py`。 `train.py` 通过 multiprocessing 的 `spawn` 启动采样 actor，可另起 evaluator。`actor.py` 给每个 actor 分配一个 `VecEnv`，按就绪顺序回收观测、批量推理，再把选定的候选下标发回对应进程。 `curriculum.py` 负责整局、战斗练习及课程参数。若某引擎回报 `EngineError`，actor 记录错误并重开会话。
+`python/train_routed.py` 用 `VecEnv` 收集整局轨迹，分别更新 Combat、Resource 和 Map 策略，并可在同一实验中安排独立评估。实验配置、检查点和恢复命令见 [三模型训练实验](routed-experiments.md)。
 
-`features.py` 把 `Obs` 转为带偏移量的 `Ragged`，用 `collate_ragged` 生成模型批次。 `model.py` 的 `PolicyValueNet` 读入实体和候选特征，返回候选分数与价值。 `infer.py` 也提供可选的进程外批量推理接口。
-
-actor 将观测、动作、行为对数概率、价值、奖励等封成轨迹或片段交给有界队列。学习进程在 `train.py` 聚批，计算 GAE 和现有 PPO 更新，写出当前权重、检查点与日志。 `evaluator.py` 读取权重快照，用独立环境评测。后续调用沿用三个现有接口层：环境的 `Obs` 与候选索引、采样到学习的轨迹结构、独立评测的快照与结果。
+`python/train_defect.py` 与 `python/evaluate_defect.py` 提供单策略训练与评测。`curriculum.py` 生成整局与战斗练习配置，`actor.py` 将轨迹写入有界队列，`train.py` 聚批并执行 PPO。`features.py` 把 `Obs` 转成 `PolicyValueNet` 使用的 `Ragged` 批次。旧单策略检查点可用 `engine/catalog/` 下的历史内容目录按特征名对齐。
 
 ## Combat Model 和 Resource Model
 
@@ -112,7 +106,7 @@ next_obs = env.step_map_node(plan.path.next_node_id)
 
 采样器只向引擎发出一次 `step_map_node`。引擎确认实际进入首跳后，Combat 和 Resource 读取完整类型序列，当前房间相对位置为 0。开局尚未选路、独立战斗、换幕或实际位置与计划不符时，路径输入为空。到达新地图决策后用最新观测重新规划。
 
-同一条轨迹按决策顺序记录虚拟选择、首跳执行和房间动作。规划中的选择复用同一份真实观测及 `Obs.steps`。每步保留角色、策略版本、采样前价值、动作行、行为对数概率、合法掩码、奖励、折扣、GAE lambda 和终止标记。地图虚拟步保存规划前缀和兼容节点集合，PPO 从这些数据重建局部路径。到达采样步数上限时，用下一真实决策的 Critic 自举。
+同一条轨迹按决策顺序记录虚拟选择、首跳执行和房间动作。规划中的选择复用同一份真实观测及 `Obs.steps`。每步保留角色、策略版本、采样前价值、动作行、行为对数概率、合法掩码、奖励、折扣、GAE lambda 和终止标记。真实环境步还根据观测中的战斗进行状态、累计战斗胜场和真实终止状态记录战斗结束。地图虚拟步保存规划前缀和兼容节点集合，PPO 从这些数据重建局部路径。到达采样步数上限时，采样器记录下一真实决策的 Critic 价值。
 
 ```python
 from sts2env import VecEnv
@@ -132,7 +126,7 @@ ppo = collate_ppo([batch], map_model)
 logp, value, entropy = ppo.evaluate(map_model.eval())
 ```
 
-在优化器更新之间创建 `RolloutPolicies`，对应版本的评估副本贯穿整批采样。发布新权重时使用新版本号。`collate_ppo` 只接收三个策略版本均相同的采样批次，评估时按记录的动作行计算对数概率。地图评估从原始 DAG 重算表示，保留梯度。采集器默认将金币和名单内的遗物也交给 Resource，可用 reset 的 `auto_gold` 和 `auto_relics` 恢复自动领取。现有 `train_defect.py` 仍是上游单策略训练入口。
+在优化器更新之间创建 `RolloutPolicies`，对应版本的评估副本贯穿整批采样。发布新权重时使用新版本号。`collate_ppo` 只接收三个策略版本均相同的采样批次，评估时按记录的动作行计算对数概率。地图评估从原始 DAG 重算表示，保留梯度。采集器默认将金币和名单内的遗物也交给 Resource，可用 reset 的 `auto_gold` 和 `auto_relics` 恢复自动领取。
 
 ## 同 Seed 分组与终局奖励
 
@@ -154,7 +148,14 @@ ppo = collate_ppo([group.batch], map_model)
 
 ## 三模型 PPO 与 GAE
 
-`RoutedPPOTrainer.run_iteration` 用同一份冻结快照采完本轮所有组，沿完整混合轨迹计算逐步 GAE，再按角色提交给三个独立优化器。虚拟步奖励为 0，折扣固定为 1，默认 `lambda_plan=1`。环境步使用原有奖励和该决策所属模型的 `gamma_env`、`lambda_env`，首跳执行也占一个环境步。最后一个虚拟步以首跳执行前的价值为下一价值，只有真实终止才截断传播。
+`RoutedPPOTrainer.run_iteration` 用同一份冻结快照采完本轮所有组，在优化前按专家拆分轨迹并计算 GAE。三个 Critic 都预测当前联合策略下的期望终局奖励。
+
+- Combat 每场战斗形成一条链。正常结束时，用战斗结束后第一个真实决策状态的冻结 Critic 价值自举，同时结束该场 Advantage 递归。战斗直接导致真实终局时，使用终局奖励，自举价值为 0。
+- Resource 和 Map 各自在一局内形成一条链。下一价值来自本专家的下一次决策，最后一次决策累计到真实终局，自举价值为 0。Map 保留每个虚拟规划步和确定性首跳执行步。虚拟步折扣为 `gamma_plan=1`，递归用 `lambda_plan`。最后一个虚拟步以首跳执行前的价值为下一价值。
+
+一段从当前决策开始，到下一链内决策、战斗出口或真实终局之前结束。每个真实环境步（含首跳执行）沿用所属模型的 `gamma_env`，虚拟规划步奖励为 0。该段有效折扣为各步折扣的乘积，每笔奖励乘上段内此前各步的折扣，默认折扣为 1 时直接求和。GAE 每接续一个链内决策，只乘一次当前步的 `lambda_env` 或 `lambda_plan`。组合后的奖励与折扣沿用完整轨迹的折扣回报语义。
+
+按步数截断的采样可用于诊断。尚未结束的链若缺少同专家的下一状态，就以该专家最后一个已记录决策的价值作为该链的自举。已结束的战斗仍使用实际出口状态的价值。
 
 PPO 使用每个虚拟选择自己的 PPO ratio、Advantage 和 Value Target。单候选步保留价值学习。按步类型配置的策略和价值损失权重分别按该类型的样本数归一化。训练日志按角色和步类型输出策略损失、价值损失、熵、近似 KL 和原始 Advantage 分布。三套权重在一轮更新成功后一起发布，发生优化错误时恢复权重和 Adam 状态。
 
@@ -172,7 +173,7 @@ Combat 完成当轮 on-policy PPO 后，使用同一个 Adam 在独立历史缓�
 
 SIL 策略项为 `−stop_gradient(max(Return − V, 0)) × log π(Action | Observation, Path)`。价值项为 `0.5 × max(Return − V, 0)²`。小批内没有正误差时跳过 Adam 更新。 [Self-Imitation Learning，ICML 2018](https://proceedings.mlr.press/v80/oh18b.html)
 
-训练配置可在 `--ppo-config` 中添加 `[sil]`。下列为默认值，`value_loss_coefficient=0` 关闭价值项，`loss_coefficient=0` 关闭 SIL。
+实验 TOML 的 `[sil]` 段配置回放。下列为默认值，`value_loss_coefficient=0` 关闭价值项，`loss_coefficient=0` 关闭 SIL。
 
 ```toml
 [sil]
@@ -185,15 +186,3 @@ max_sample_age = 8
 ```
 
 回放小批数按当轮实际 Combat PPO 更新次数乘以 `replay_update_ratio` 决定，累积小数额度。历史样本不足时可用较小的小批，空缓冲区时本轮整数额度跳过。日志 `combat_sil` 记录合格历史样本和抽中样本的年龄直方图、正误差比例、淘汰量，以及历史、上一轮与当前轮的终局楼层直方图。楼层按局计数。训练进程持有有界回放缓冲区，并在完整实验检查点里保存压缩回放和原始终局元数据。
-
-## 删除目录后的路径审计
-
-| 范围 | 核对结果 |
-| --- | --- |
-| 构建和核心 Python | `sts2env`、`sts2rl` 及冒烟脚本从自身位置定位版本子树。引擎运行还需要外部游戏文件。已取消缺少版本文件时回退 v0.111.0 的行为。 |
-| 词表和内容目录 | 当前路径指向 v0.114.0。旧版本目录、上游审计文本和 `card_stats/` 属于离线资料。 |
-| Rust、sts2-sim 与实机桥 | `sts2env/env.py` 的 Rust 选项与 `tools/engine_bench.py` 依赖外部 `sts2-serve`。`sts2env/sim_client.py`、`sts2rl/combat_search.py` 和 `tools/sim_*.py` 依赖未随 v0.114.0 发布的 `Sts2SimServe`。 `Directory.Build.targets` 的共享源码规则只在构建缺席的 `Sts2Bridge` 项目时生效，`tree_live.py` 还依赖上游私有的实机流程。 |
-| 历史实验与运维 | `tools/clone/pair_diff.py` 等版本对比脚本需要旧对照 DLL。 `tools/clone/env_fork_demo.py` 可显式传入当前 Release DLL，Windows 用 `--nice 0`。 `tools/remote/`、部分评测和论文复现工具依赖上游的机器配置、外部种子、实验数据、权重或 CombatSolver。 `dashboard.py`、`dashboard_lite.py` 和 `exam_compare.py` 使用 Python 3.12 的 f-string 语法。 |
-| 文档 | 版本 README 已改为本地构建入口，上游适配记录链接固定到审计提交。源码注释中还有上游设计笔记和历史路径，CLI 构建及本地冒烟不读取这些记录。 |
-
-本次运行范围是 Windows x64 的 C# 构建、引擎自检、Python 环境和并行采样冒烟，以及 CPU 上的模型前向。完整训练、GPU、Linux、远程协同、实机桥和历史对照实验属于独立验证范围。

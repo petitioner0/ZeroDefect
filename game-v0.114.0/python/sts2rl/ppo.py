@@ -1,4 +1,4 @@
-"""PPO and GAE primitives shared by the AlphaDefect and routed learners."""
+"""单策略与三模型训练共用的 PPO 和 GAE 计算。"""
 from __future__ import annotations
 
 import numpy as np
@@ -10,7 +10,7 @@ def gae(values: np.ndarray, rewards: np.ndarray, gamma: float | np.ndarray, lam:
         cut: np.ndarray | None = None, boot: float = 0.0, nv: np.ndarray | None = None, luck: list | None = None,
         *, terminated: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """单条轨迹或整局的一段。boot 为段后状态的价值，真实终局为 0。
-    cut 和 nv 用于原 AlphaDefect 的强制探索与运气校正。
+    单策略训练用 cut 和 nv 处理强制探索与运气校正。
     """
     n = len(values)
     discounts = np.broadcast_to(gamma, (n,))

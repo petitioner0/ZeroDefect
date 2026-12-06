@@ -28,7 +28,7 @@ class TrainConfig:
     run_dir: str = "runs/defect_combat"
     # 角色（2026-11-06 起可配，储君观测调研.md）：整局、战斗课程、评测、求解器导出都用它；卡池、遗物池、药水池按角色取（curriculum.CurriculumConfig.for_character）。
     character: str = "DEFECT"
-    # 规模（租用机上按 calibrate.py 的结果设置）
+    # 本地训练规模
     actors: int = 2                 # 采集进程数
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
     actor_device: str = "cpu"       # 采集进程的推理设备：cpu 或 cuda
@@ -109,18 +109,10 @@ class TrainConfig:
     collate_workers: int = 1        # 学习时组批的线程数（2026-10-28，决策记录 158）：去掉主机同步后学习快了，单线程组批跟不上，主线程每批等约 1.2 秒
     target_kl: float = 0.02         # 一遍训练后近似 KL 超过 1.5 倍此值就停止本轮更新
     max_policy_lag: int = 3         # 轨迹的策略版本比当前落后超过这个数就丢弃
-    # 主线 B 上 3 → 6（第 77,622 版起，决策记录 177，用户：第一幕只有约 84% 入训，要推到 95–99%）：改之前近 300 版各幕入训都只有约 79%，
-    # 被排除的几乎全是 B 本机采集进程的步（本机送来的约 56% 入训，A 送来的 99%）。落后的步仍按采集时的旧对数概率算概率比并截断
-    # （PPO 本来就这样处理离策略），学习端的速度不变。收到时落后几版的分布记在 lag_hist、run_lag_act
     # 整局分段提交（2026-10-28，决策记录 169）：整局没送出的部分满这么多步后，在下一个选路线决策前切一段先送，
     # 下一段第一步的价值作自举。原来整局打完才送，长局开头的步大多排到过旧（第一幕只有约 34% 入训）。None 为整局打完才送
     run_segment_steps: int | None = None
     queue_steps: float = 1.5        # 轨迹队列容量（以 batch_steps 的倍数计）；满时采集进程暂停，避免产生会被丢弃的数据
-    # 主线 B 上 1.5 → 0.75（第 78,004 版起，决策记录 178）：开双机协同时本机采集的轨迹要先后排两道这么大的队列（采集队列、取数缓冲），
-    # A 的只排后一道，本机的步因此常落后 4–8 版；减半后整局各幕入训 92.7% → 100%，学习端每版从 3.50 秒变成 3.30 秒
-    # 双机协同时本机采集队列只留这么多条（决策记录 197：本机轨迹先过这一级、再过取数缓冲，远程的只过后一级；
-    # 实测本机送出时只落后 0–2 版，过旧都出在排队上）。None 为按 queue_steps 算
-    local_queue_items: int | None = None
     queue_item_steps: int = 50      # 队列按条数限容，这是换算用的每条轨迹平均步数（实测每局约 50 步；原来按 16 算，队列实际能囤约 4.7 批，4090 机上 44% 的步数排到过旧被丢）
     prefetch_steps: float = 0.0     # 学习进程后台预取的轨迹量（以 batch_steps 的倍数计），取轨迹与学习重叠；0 为关闭（主线程直接从队列取）。
                                     # 4090 机实测：取数时间 1.26→0.95 秒，但学习线程争 GIL，学习 2.67→3.05 秒，总体略慢，所以默认关
@@ -219,7 +211,6 @@ class TrainConfig:
     eval_runs: int = 48
     eval_workers: int = 4           # 评测工作进程数，每个进程管 eval_envs 个引擎、在 CPU 上单线程推理
     eval_device: str = "cpu"        # 评测的网络推理放在哪里：cpu 或 cuda（显卡有空时省下 CPU 给采集；推理按 FP32、关 TF32）
-    eval_cpu_cores: float = 5.0     # 评测（含引擎）最多用几个核：用 cgroup 硬限制。超线程上再多会和训练抢物理核
     # 单局步数上限：策略可能在某个决策点来回打转（引擎的管道模式不限步数），超过就按卡住结束、记为失败
     max_steps_run: int = 6000
     max_steps_combat: int = 600
@@ -243,15 +234,14 @@ class TrainConfig:
     eval_time_cap: float = 600.0
     eval_envs: int = 4
     eval_nice: int | None = None    # None：评测以 SCHED_IDLE 调度（只用空闲 CPU）；给整数时为普通调度、nice 加这么多（决策记录 198）
-    # 评测种子的口径名（写进 eval.jsonl 的 seed_set，看板按它认 P1 评测）；空时按种子数写“N 个分层 RT 种子”。remote_eval.py 按种子池名设，
-    # 单机训练时在配置里直接给（储君暂时在 A 上单机训练，2026-11-06）
+    # 评测种子集的名称，写入 eval.jsonl 的 seed_set。
     eval_seed_set: str = ""
-    eval_seeds: list | None = None  # 评测种子；None 为 EVAL000…（eval_runs 个）。决策记录 198 起主线用 tools/remote/eval_seeds.json 里按难度分层抽的 RT 种子
+    eval_seeds: list | None = None  # None 时从 EVAL000 起生成 eval_runs 个种子
     eval_merge_equiv: bool = False  # 评测的贪心按等价动作合并（两张一模一样的牌合计概率，sts2rl.greedy，决策记录 205）；False 为逐候选取最大
     eval_use_ema: bool = False      # 评测用权重文件里的滑动平均权重 ema_state（决策记录 223）；文件里没有这一项时照常用当前参数
     eval_keep_runs: int = 0         # 每轮评测的逐局结果（复测的格式）留最近多少轮到 run_dir/eval_runs/（另留最近 2 轮的权重），复测同一版本时沿用，0 为不留（决策记录 203）
     eval_combats: int = 128         # 每轮评测另打的单场战斗（课程按进度 0.5 抽题，看板评测明细的“战斗评测”）；决策记录 198 起主线为 0
-    # 评测的每局整局（不论输赢）另存一份回放到 run_dir/eval_replays/（2026-10-29 起，决策记录 175）：给实时胜率模型（tools/winprob/）攒数据。
+    # 每局评测可额外保存一份回放到 run_dir/eval_replays/。
     # 只多写磁盘（回放本来就逐步记着，原来只存通关的局到 replays/），不加算力；每局约 40 KB
     eval_replay_all: bool = False
     # 训练采集里从第一层开打的整局按这个比例抽样另存回放到 run_dir/run_replays/（决策记录 236）：新随机种子、不论输赢，给实时胜率模型攒数据；
@@ -284,9 +274,6 @@ class TrainConfig:
     # 路线摘要（观测格式版本 7，2026-10-27 起，用户决定两条线都开）：地图决策时给每个现在可前往的节点加一条记录，
     # 汇总从它出发到本幕 Boss 的全部路线（各类房间最少最多几个、精英与休息处的取舍、精英前有没有火堆），见 观测格式.md
     route_summary: bool = False
-    # 采集用的引擎（2026-10-27 起可选）：csharp 为游戏本体（Sts2Headless），rust 为 rust-engine/ 的重写引擎（快、与 C# 逐步对拍
-    # 约 99.4% 一致；不支持 route_summary 与中途开局 run_start_probs）。评测进程不看这一项，始终用 C#（准绳）
-    engine: str = "csharp"
     # 战斗课程里用各幕真实快照重打普通战、精英战的比例（占全部战斗，不计入进度调节）及其中打精英战的比例。
     # 第二幕 0.15 → 0.35（构筑训练起）→ 0.4；第一、三幕 0 → 0.15、0.1（真实局面扩到三幕起）
     act1_fraction: float = 0.15
@@ -303,11 +290,6 @@ class TrainConfig:
     # 房间结果记录（2026-10-27 起，决策记录 146，见 room_log.py）：整局里真打的战斗与用真实快照重打的练习战，按这个比例抽样记下
     # 开打时的玩家快照、遭遇与结果，给“房间结果模型”（辅助选路搜索）当训练数据。0 为不记
     room_log: float = 0.0
-    # 双机协同（2026-10-28 起，决策记录 155，见 bridge.py）：学习进程在内网地址 bridge_bind:bridge_port 上收远程采集机送来的轨迹、
-    # 向它发最新权重；bridge_token_file 是 32 字节口令（十六进制）。bridge_port 为 0 时不开
-    bridge_port: int = 0
-    bridge_bind: str = ""
-    bridge_token_file: str = ""
     snapshot_pool: int = 256        # 每个采集进程每个快照池保留最近多少份
     # 求解器筛选的 Boss 练习（2026-10-25 起，见 solver_pool.py）：本机用 Combat Solver 标注真实快照能不能赢，
     # 真实快照的 Boss 名额里 solver_share 改打“能赢”的局面，模型还没赢过的优先
@@ -391,7 +373,7 @@ class TrainConfig:
     combat_value_frac: float = 1.0
     combat_anchor_coef: float = 0.0
     combat_anchor_ckpt: str = ""
-    # 搜索标签的 KL 辅助损失（2026-11-17 训练中用搜索的试点，sts2rl/search_kl.py；标签由 tools/future/search_stream.py 产出）：search_kl_coef > 0 时
+    # 可从已有搜索标签计算 KL 辅助损失。search_kl_coef > 0 时启用。
     # 每个 PPO 小批另取 search_kl_batch 个搜索过的局面，损失加 search_kl_coef × KL(搜索改进后的分布 ‖ 当前策略)。标签从 search_kl_dir 下的 labels_*.jsonl 持续读入，
     # 最多留 search_kl_buffer 个；search_kl_max_age > 0 时只用最近这么多版的网络产的标签；缓冲少于 search_kl_min 个时不加。默认关，与原来完全相同
     search_kl_coef: float = 0.0
@@ -401,18 +383,7 @@ class TrainConfig:
     search_kl_max_age: int = 0
     search_kl_min: int = 1024
     search_kl_compiled: bool = True     # 标签批的前向走学习端编译的 fwd（learner_compile 时）；False 为不编译的 net.forward_all
-    # 采集端用搜索出手（2026-11-17，局外适应搜索战斗，sts2rl/actor_search.py）：search_collect_rooms 非空时（如 "Boss,Elite"），整局里这些房间的战斗照部署方式出手——
-    # 首选概率 ≥ search_collect_tau 取最大，犹豫时做 search_collect_sims 次模拟的整局树搜索（λ search_collect_lam，每个采集进程另开 search_collect_procs 个推演引擎）；
-    # 这些步记为 det，学习端不进策略梯度、回报照常（局外决策学的是战斗有搜索时的价值）。默认空，与原来完全相同。宜配 envs_per_actor 1（换局要从头重放）
-    search_collect_rooms: str = ""
-    search_collect_sims: int = 32
-    search_collect_procs: int = 8
-    search_collect_tau: float = 0.9
-    search_collect_lam: float = 0.06
-    search_collect_min_visits: int = 4      # 最终选法只看访问数不少于它的候选（8 次模拟时要 2，否则几乎没有合格的候选、搜索不改选）
-    search_collect_dll: str = ""            # 搜索器的引擎程序集（空为部署目录里的；要带战后奖励确定化补丁 e0797a2 的）
     # 整局里这些房间的战斗按贪心确定性出手（不做搜索），同样记为 det（不进策略梯度、回报照常）：局外决策在接近部署强度的战斗下学
-    # （2026-11-17 选路探针：训练时战斗采样出手比部署的贪心弱，局外偏回避精英）。与 search_collect_rooms 同时给出时，后者的房间做搜索。默认空，与原来相同
     det_greedy_rooms: str = ""
     # 同种子成组采集（决策记录 267，默认 1 为关）：每个采集进程把同一个种子连续发给 run_group 局整局；学习端（要 macro_cross_segment）等同组的局都打完，
     # 局外决策的优势减去同组其他局在同一局面（帧签名相同）上的优势的平均（同前缀留一基线：别的局的结果与本局这一步的动作无关，不引入偏差）；
@@ -483,7 +454,7 @@ class TrainConfig:
     fh_lr: float = 1e-4
     # 跳过稳赢战斗（reports/跳过稳赢战斗方案.md，猎人决策记录第 14 条；默认全关，行为与原来完全相同）：
     # co_heads 时学习端另训结果头（model.CombatOutcomeHeads：赢下后的战后血量分布、每瓶药水用掉的概率），读主干的 detach 副本、单独的 Adam（co_lr），
-    # 随检查点保存、随权重文件发给采集进程；co_init 为初值（tools/combat_model.py 训好的冻结主干模型，只取它的 hp、pot 两个头），检查点里已有结果头时不用。
+    # 结果头随检查点保存并发布给采集进程。co_init 只在检查点未包含结果头时提供初值。
     # skip_easy 时采集端在整局里选路后直接开打的 skip_rooms 战斗的第一帧，辅助头预测胜率不低于 skip_p、遭遇不在 skip_blacklist（按前缀）、
     # 这一局不是“完全真打”的局（开局时以 skip_real_runs 的概率指定）时，以 skip_prob 的概率不打：按结果头抽战后血量（加上按（幕，房间）
     # 滚动估计的校准偏差，速率 skip_hp_ema）、按药水头逐瓶抽签，发引擎的 resolve 请求直接结束；这一帧不进轨迹，整局分段的步数计数补上这类战斗的平均步数。
@@ -571,6 +542,10 @@ class TrainConfig:
         a = p.parse_args(argv)
         if a.config:
             raw = json.load(open(a.config, encoding="utf-8"))
+            if raw.get("engine", "csharp") != "csharp":
+                p.error("本仓库仅支持 Sts2Headless 引擎")
+            if raw.get("bridge_port") or raw.get("search_collect_rooms"):
+                p.error("配置启用了已移除的远程采集或采集端树搜索")
             for k, v in raw.items():
                 if k == "model":
                     for mk, mv in v.items():

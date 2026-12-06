@@ -26,7 +26,6 @@ import threading
 
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, deck_bin, merge_counts, run_actor
 from .evaluator import run_evaluator
-from .resources import start_sampler
 from .solver_pool import LabelStats
 from .config import TrainConfig
 from .distill import DistillBuffer
@@ -372,7 +371,7 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         adv = np.zeros(n, np.float32); ret = np.zeros(n, np.float32)
         gae_macro(v, R.astype(np.float32), np.ones(n, bool), cfg.macro_lam, adv, ret, forced, 0.0)
     vers = cat("vers")
-    return {"deferred": True, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
+    return {"deferred": True, "segment": True, "mode": MODE_RUN, "len": n,
             "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),
             "adv": adv, "ret": ret, "boot": 0.0, "sig": cat("sig"),
@@ -538,9 +537,6 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
                     for t, _ in v:
                         t.record_stream(cur)
         yield idx, b
-
-
-REMOTE_RANK0 = 100     # 远程采集机上采集进程的编号起点（tools/remote/remote_actors.py），与本机的 0…actors−1 不重叠，随机数种子也就不同
 
 
 class Feeder:
@@ -880,7 +876,7 @@ def main(argv=None):
                 st[n] = muon.x_of(n, p).detach().cpu()
         return st
     # 跳过稳赢战斗的结果头（config.co_heads，model.CombatOutcomeHeads）：单独的模块与 Adam，读主干的 detach 副本，不影响策略与价值的学习；
-    # 随检查点保存（co、co_opt）、随权重文件发给采集进程（co_state）。检查点里没有时用 co_init 的头作初值（tools/combat_model.py 训好的冻结主干模型）
+    # 结果头及其优化器随检查点保存。缺少结果头时可用 co_init 初始化。
     co = co_opt = None
     if cfg.co_heads:
         co = CombatOutcomeHeads(cfg.model.d).to(device)
@@ -928,10 +924,8 @@ def main(argv=None):
 
     ctx = mp.get_context("spawn")
     # 反压：队列按“约 1.5 批”的轨迹数设上限（战斗平均约 16 步）；学习跟不上时采集进程阻塞，而不是产生过旧的数据
-    # 双机协同时本机轨迹要过两级队列（这里与取数线程的缓冲），远程的只过缓冲一级，本机的因此排得更久、更容易过旧（决策记录 196、197）：
-    # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
     q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
-    out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
+    out_q = ctx.Queue(maxsize=q_items); stop = ctx.Event()
     actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
     if cfg.eval_runs > 0 and cfg.eval_envs > 0:
         # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
@@ -939,16 +933,6 @@ def main(argv=None):
     for p in actors:
         p.start()
     feeder = Feeder(out_q, int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps)) if cfg.prefetch_steps > 0 else None
-    bridge = None
-    if cfg.bridge_port:
-        # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
-        from .bridge import BridgeServer, load_token
-        if feeder is None:
-            feeder = Feeder(out_q, q_items)
-        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
-        bridge.set_version(version)
-        print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
-    sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
     from .value_probe import LearnerProbe
     value_probe = LearnerProbe(cfg) if cfg.value_probe else None
     started_at = time.time()
@@ -991,7 +975,7 @@ def main(argv=None):
                     trajs.append(d); n_steps += int(d["fresh"].sum()); n_deferred += int(d["fresh"].sum())
             # 落后版本数的拆分（决策记录 196，只统计）：actor 为送出时采集进程已落后几版（v_send − 该步版本），queue 为送出到收到之间又过了几版
             # （收到时版本 − v_send，含采集进程在队列满时的阻塞）；按步计数。rank 为各采集进程 [收到步数, 过旧步数, 等待秒数合计（按步）]
-            lag_split = {k: {"actor": np.zeros(LAG_BINS, np.int64), "queue": np.zeros(LAG_BINS, np.int64)} for k in ("local", "remote")}
+            lag_split = {"actor": np.zeros(LAG_BINS, np.int64), "queue": np.zeros(LAG_BINS, np.int64)}
             rank_lag: dict[int, list[float]] = {}
             # 各类练习这一批的 [结束局数, 收到步数, 入训步数, 胜场, 战损合计（战斗练习：血量变化占最大生命，负为掉血）]（决策记录 197，只统计）
             cur: dict[str, list[float]] = {}
@@ -1011,7 +995,6 @@ def main(argv=None):
                 if kind == "engine_error":      # 引擎报错的局已在采集端作废、没有轨迹；只计数，并入这一版的 stuck（监督脚本的 0.1% 报警线按它算）
                     engine_err_n += 1
                     continue
-                item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
                 if item["mode"] == MODE_RUN:
                     run_items.append(item)
                 if not item.get("segment"):     # 整局中途送出的段只用来学习，不算一局
@@ -1030,9 +1013,8 @@ def main(argv=None):
                     long_kept += int((~item["fresh"] & (version - item["vers"] >= 0)).sum())
                     item["fresh"] = version - item["vers"] >= 0
                 if "v_send" in item:
-                    src = "remote" if item["remote"] else "local"
-                    lag_split[src]["actor"] += np.bincount(np.clip(item["v_send"] - item["vers"], 0, LAG_BINS - 1), minlength=LAG_BINS)
-                    lag_split[src]["queue"][int(np.clip(version - item["v_send"], 0, LAG_BINS - 1))] += item["len"]
+                    lag_split["actor"] += np.bincount(np.clip(item["v_send"] - item["vers"], 0, LAG_BINS - 1), minlength=LAG_BINS)
+                    lag_split["queue"][int(np.clip(version - item["v_send"], 0, LAG_BINS - 1))] += item["len"]
                     rl = rank_lag.setdefault(int(rank), [0, 0, 0.0])
                     rl[0] += item["len"]; rl[1] += int(item["len"] - item["fresh"].sum()); rl[2] += item["len"] * (time.time() - item["t_send"])
                 if item["mode"] == MODE_RUN:
@@ -1104,7 +1086,7 @@ def main(argv=None):
             fresh = np.concatenate([t["fresh"] for t in trajs])
             forced = np.concatenate([t["forced"] for t in trajs])
             legacy = np.concatenate([t["legacy"] for t in trajs])
-            # 照部署方式确定性出手的步（search_collect，sts2rl/actor_search.py）：动作不是策略采样的，不进策略梯度、不参与战斗优势的标准化；回报与价值照常
+            # 确定性贪心步仅用于回报和价值计算，从策略梯度和战斗优势标准化中排除。
             det = np.concatenate([t["det"] if t.get("det") is not None and len(t["det"]) == t["len"] else np.zeros(t["len"], bool) for t in trajs])
             use = np.flatnonzero(fresh)
             if cfg.combat_value_frac < 1:       # 只训局外（决策记录 267）：战斗步只抽一部分训价值头与辅助头
@@ -1421,7 +1403,7 @@ def main(argv=None):
                           "co_pot_n": int(c_[3])}
             stats["nan_skipped"] = n_skip
             if det_used:
-                stats["det_steps"] = det_used       # search_collect：这一版里照部署方式出手的步数（不进策略梯度）
+                stats["det_steps"] = det_used
             if teacher_on:
                 a3 = acc3.tolist()
                 stats |= {"anchor_kl": a3[0] / max(a3[2], 1), "anchor_agree": a3[1] / max(a3[2], 1), "anchor_coef": anc_coef}
@@ -1520,8 +1502,6 @@ def main(argv=None):
                         if k in ema:
                             ema[k].lerp_(v.detach().float(), 1.0 - cfg.ema_decay)
             publish(net, weights_path, version, progress, shaping(), pub_extra())
-            if bridge is not None:
-                bridge.set_version(version)
 
             # ---- 记录
             now = time.time(); sps = steps_since / (now - t_last); t_last, steps_since = now, 0
@@ -1600,7 +1580,7 @@ def main(argv=None):
                    # 这一批结束的整局：死因（局数）与各 Boss 的 [打赢场数, 场数]，键同评测的 deaths、bosses；看板上从开始记录起累计
                    "run_deaths": run_deaths, "run_bosses": run_bosses,
                    # 整局各幕、各类局外决策的入训比例，强制探索改选的一步差与所在局的结局（决策记录 168；看板上累计多批）
-                   **intake_stats(run_items, runs), "lag_split": {k: {j: h.tolist() for j, h in v.items()} for k, v in lag_split.items()},
+                   **intake_stats(run_items, runs), "lag_split": {"local": {k: h.tolist() for k, h in lag_split.items()}},
                    "rank_lag": {str(r): [int(a), int(b), round(c / max(a, 1), 2)] for r, (a, b, c) in sorted(rank_lag.items())}, "run_segments": int(sum(1 for t in run_items if t.get("segment"))),
                    # 这一批结束的整局：精英战 [场数, 用的药水瓶数]；各幕 Boss 战开打时 [场数, 手上药水瓶数合计]
                    "run_elite": [int(sum(t["elite_fights"] for t in runs)), int(sum(t["elite_pots"] for t in runs))],
@@ -1628,7 +1608,6 @@ def main(argv=None):
                    **({"luck": {"n": luck[0], "mean": round(luck[1] / luck[0], 5), "rms": round((luck[2] / luck[0]) ** 0.5, 5),
                                "d_rms": round((luck[3] / luck[0]) ** 0.5, 5), "d_rms_cv": round((luck[4] / luck[0]) ** 0.5, 5),
                                "applied": bool(cfg.luck_cv_apply)}} if luck[0] else {}),     # 战斗收尾落差（按幕：[场数, 去均值前的平均]），愚者决策记录第 8 条
-                   "remote_used": int(sum(int(t["fresh"].sum()) for t in trajs if t.get("remote"))), **(bridge.stats() if bridge is not None else {}),
                    "stuck": int(sum(t["stuck"] for t in ended)) + engine_err_n, "engine_errors": engine_err_n, "progress": round(progress, 3),
                    "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
                    "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
@@ -1648,7 +1627,6 @@ def main(argv=None):
         stop.set()
         if value_probe:
             value_probe.writer.close()
-        sampler_stop.set()
         if feeder:
             feeder.stop.set()
         save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())

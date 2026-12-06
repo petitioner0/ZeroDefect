@@ -12,7 +12,7 @@ namespace Sts2Headless;
 ///   {"op":"step_map_node","node_id":65538}  只执行当前地图决策的下一真实节点
 /// 整局 reset 带 "map_moves_only":true 时，地图决策只提供路线，药水仍可按房间规则使用。
 ///   {"op":"reseed","seed":7}  确定化：换掉以后要用的随机数、重洗抽牌堆（搜索用），返回当前决策的观测
-///   {"op":"resolve","hp":40,"potions":["POTION.X"]}  跳过稳赢的战斗（reports/跳过稳赢战斗方案.md）：整局里战斗的顶层出牌决策时杀光敌人、走正常胜利流程，战后设血量、去药水
+///   {"op":"resolve","hp":40,"potions":["POTION.X"]}  在顶层出牌决策处按胜利流程结束战斗，并设置战后血量和消耗的药水。
 ///   {"op":"branch","salt":7}  局外分枝的公平重设（Branch.Apply，决策记录 258）：换掉玩家看不到的整个未来（卡牌奖励、商店、遭遇、事件、后几幕），
 ///                             看得到的不变；返回当前决策的观测。reset 也可带 "branch"（在 replay 之后做），再带 "first" 就接着走那一步
 ///   {"op":"vocab"}            返回词表（UTF-8 文本，每行一个键）
@@ -76,7 +76,7 @@ public static class Server
         // 这样 reset 原文 + 动作带照样能复现恢复之后的局面（reset 的这几项本来就在 reset 原文里）
         void Tail(JsonElement req, RunSession run, bool record)
         {
-            // 搜索用（tools/mcts_eval.py）：开局后按 "replay" 里的动作重放到当前局面（中间不编码观测），
+            // 开局后按 "replay" 里的动作重放到当前局面，中间不编码观测。
             // 再按 "reseed" 换随机数、重洗抽牌堆，按 "first" 走一步，一次往返完成
             if (req.TryGetProperty("replay", out var rp) && rp.ValueKind == JsonValueKind.Array)
                 foreach (var x in rp.EnumerateArray())
@@ -160,7 +160,7 @@ public static class Server
                 }
                 else if (op == "state")
                 {
-                    // 对拍用（Rust引擎方案.md）：规范化战斗状态与候选，UTF-8 JSON，只读
+                    // 只读导出规范化战斗状态与候选，返回 UTF-8 JSON。
                     if (run == null) throw new InvalidOperationException("尚未 reset");
                     reply = StateProbe.Json(run, decision);
                 }
@@ -171,7 +171,7 @@ public static class Server
                 }
                 else if (op == "save")
                 {
-                    // sts2-sim 对拍与搜索用（engine/Sts2SimServe/方案.md）：游戏自己的整局存档（RunManager.ToSave，同存档文件的内容），
+                    // 导出游戏的整局存档（RunManager.ToSave），
                     // UTF-8 JSON，只读，不走一步；由 tools/sim_transplant.py 转成 sts2-sim 的移植快照
                     if (run == null) throw new InvalidOperationException("尚未 reset");
                     var save = MegaCrit.Sts2.Core.Runs.RunManager.Instance.ToSave(null);
@@ -194,7 +194,7 @@ public static class Server
                 }
                 else if (op == "player")
                 {
-                    // 牌组前瞻用（tools/lookahead_eval.py）：当前玩家快照（同 Snapshot.Player）与当前幕，UTF-8 JSON，不走一步、不编码观测
+                    // 导出当前玩家快照与当前幕，返回 UTF-8 JSON。
                     if (run == null) throw new InvalidOperationException("尚未 reset");
                     var st = RunSession.State;
                     reply = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Dictionary<string, object>
@@ -298,7 +298,7 @@ public static class Server
                     }
                     else if (op == "resolve")
                     {
-                        // 跳过稳赢的战斗（reports/跳过稳赢战斗方案.md）：{"op":"resolve","hp":战后血量,"potions":["POTION.X",…]}，
+                        // 按胜利流程结束当前战斗，应用请求中的战后血量和药水消耗。
                         // 只在整局里战斗的顶层出牌决策时可用；杀光敌人走正常胜利流程，之后设血量、去药水，返回下一个决策（奖励界面）
                         if (run == null || decision == null) throw new InvalidOperationException("尚未 reset");
                         int rhp = req.GetProperty("hp").GetInt32();

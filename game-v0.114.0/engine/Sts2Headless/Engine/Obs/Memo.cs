@@ -69,18 +69,8 @@ public sealed partial class Observation
     [ThreadStatic] static EncodeMemo? _memo;
     static EncodeMemo? Memo => _memo is { Off: 0 } m ? m : null;
 
-    /// <summary>为假时不记忆（bench-encode --ab 在同一进程里交替开关、对照耗时与帧）。</summary>
-    public static bool MemoEnabled = true;
-    static void MemoBegin() { FrozenEpoch++; if (!MemoEnabled) { _memo = null; return; } var m = _memoStore ??= new EncodeMemo(); m.Clear(); _memo = m; }
-    static void MemoEnd() { FrozenEpoch++; _memo?.Clear(); _memo = null; }
-
-    /// <summary>
-    /// 正在编码、局面不变（记忆启用且没停用）时为真。无头引擎的钩子监听者池（PerfPatches.HookListenerPool）据此把这一帧的监听者序列
-    /// 只算一遍、之后共用（编码期间监听者的集合与 Contains 的结果都不变，理由同上）；实机桥接没有那个补丁，这里只是个标记。
-    /// </summary>
-    public static bool Frozen => _memo is { Off: 0 };
-    /// <summary>每次 Encode 开头、结尾各加一（冻结的监听者序列按它作废）。</summary>
-    [ThreadStatic] public static int FrozenEpoch;
+    static void MemoBegin() { var m = _memoStore ??= new EncodeMemo(); m.Clear(); _memo = m; }
+    static void MemoEnd() { _memo?.Clear(); _memo = null; }
     /// <summary>临时改局面期间停用记忆（成对调用）。</summary>
     static void MemoPause() { if (_memo != null) _memo.Off++; }
     static void MemoResume() { if (_memo != null) _memo.Off--; }

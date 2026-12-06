@@ -18,7 +18,7 @@ static class Cli
         GodotShim.Verbose = args.Contains("-v");
         bool god = args.Contains("--god");
         string mode = args.Where(a => !a.StartsWith('-')).FirstOrDefault() ?? "one";
-        // 自检（游戏更新后第一步，见 引擎模块与游戏更新适配.md）：补丁找不到目标时登记下来继续，最后一次列全
+        // 自检时登记找不到目标的补丁，运行结束后汇总。
         if (mode == "selfcheck") GameCompat.SelfCheck = true;
         if (args.Contains("--first-chance"))
             AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
@@ -91,7 +91,8 @@ static class Cli
             case "catalog":
             {
                 // 追加词表并导出内容目录：catalog [版本]
-                string version = pos.ElementAtOrDefault(1) ?? AppContext.GetData("Sts2GameVersion") as string ?? "v0.111.0";      // 默认取编译时的游戏版本（engine/game_version.txt）
+                string version = pos.ElementAtOrDefault(1) ?? AppContext.GetData("Sts2GameVersion") as string
+                    ?? throw new InvalidOperationException("缺少构建时的 Sts2GameVersion 配置");
                 Vocab.Load();
                 int added = Catalog.ExtendVocab();
                 Vocab.Save(Vocab.DefaultPath);
@@ -99,21 +100,6 @@ static class Cli
                 Directory.CreateDirectory(dir);
                 Catalog.Export(Path.Combine(dir, "catalog.json"), version);
                 Console.WriteLine($"词表 {Vocab.Count} 项（新增 {added}），目录写入 {dir}");
-                break;
-            }
-            case "sim-tables":
-                // sts2-sim 观测移植查的静态表（卡牌、遗物、能力、药水、附魔的 DynamicVars）：sim-tables [输出路径]
-                SimTables.Export(pos.ElementAtOrDefault(1) ?? "sim_tables.json");
-                break;
-            case "obs-tables":
-                // Rust 观测编码查的静态表：obs-tables [输出路径]
-                ObsTables.Export(pos.ElementAtOrDefault(1) ?? "obs_tables.json");
-                break;
-            case "solve-test":
-            {
-                // 用 Combat Solver 模组试解一场战斗（只用于评估）：solve-test 配置.jsonl 行号 [--timeout-s 秒]，见 SolverHarness
-                int ti = Array.IndexOf(args, "--timeout-s");
-                SolverHarness.Run(pos[1], int.Parse(pos[2]), ti >= 0 ? double.Parse(args[ti + 1]) : 600);
                 break;
             }
             case "bench-combat":
@@ -140,10 +126,6 @@ static class Cli
                 Console.WriteLine($"{n} 场 {steps} 步，{swb.Elapsed.TotalSeconds:F1} s，每步 {swb.Elapsed.TotalMilliseconds / steps:F3} ms");
                 break;
             }
-            case "bench-encode":
-                // 观测编码与 step 的确定性微基准：bench-encode 题目.json 动作.json [--n 题数] [--reps 5] [--passes 3] [--fmt 格式] [--privileged]（见 EncodeBench）
-                Environment.ExitCode = EncodeBench.Run(args, pos);
-                break;
             case "mapgen-check":
             {
                 // 对 N 个种子 × 3 幕生成地图，输出摘要的哈希与耗时；分别在有/无性能补丁（STS2_NO_PERF=1）下运行后比较

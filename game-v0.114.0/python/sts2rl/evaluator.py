@@ -2,11 +2,7 @@
 A10 Defect 整局，外加一组固定的战斗课程（进度 0.5），结果追加到 run_dir/eval.jsonl。评测不参与训练，只用于看板和比较。
 评测进行中把进度写到 run_dir/eval_progress.json，供看板显示。
 
-评测只用训练闲置的资源：推理在 CPU 上做（不碰显卡），本进程及其引擎以 SCHED_IDLE 调度，训练需要 CPU 时评测自动让路。
-CPU 推理单线程较慢，所以开 eval_workers 个工作进程并行（线程会被 GIL 卡住），每个进程管 eval_envs 个引擎；
-工作进程继承空闲调度，常驻复用，只在权重版本变化时重新载入（从本进程写出的快照载入，保证一轮评测用同一个版本）。
-SCHED_IDLE 只保证不抢时间片；这台机器 36 个线程只有 18 个物理核，评测占满超线程仍会拖慢训练，
-所以再用 cgroup 把评测（含工作进程和引擎）限制在 eval_cpu_cores 个核以内。
+eval_workers 控制评测工作进程数，每个进程管理 eval_envs 个引擎。每轮评测用同一份权重快照。
 
 一轮的全部对局（整局在前、战斗在后）放进一个共享队列，哪个引擎空了就取下一局：
 不会出现某个进程还在打长局、其余进程干等的情况，整局和战斗之间也没有关卡。
@@ -58,25 +54,10 @@ def run_evaluator(cfg, weights_path: str, run_dir: str, stop_event) -> None:
         (Path(run_dir) / "eval_error.txt").write_text(traceback.format_exc(), encoding="utf-8")
 
 
-def _cpu_cap(cores: float) -> str:
-    """把本进程（及之后启动的子进程）放进限额 cgroup：最多用 cores 个核。成功返回空串，否则返回原因。"""
-    root = Path("/sys/fs/cgroup")
-    try:
-        ctl = root / "cgroup.subtree_control"
-        if "cpu" not in ctl.read_text().split():
-            ctl.write_text("+cpu")
-        g = root / "sls2-eval"
-        g.mkdir(exist_ok=True)
-        (g / "cpu.max").write_text(f"{int(cores * 100_000)} 100000")
-        (g / "cgroup.procs").write_text(str(os.getpid()))
-        return ""
-    except OSError as e:
-        return str(e)
-
-
 def _idle_priority(nice: int | None = None) -> None:
-    """本进程（及之后启动的引擎子进程）只在 CPU 空闲时运行；给了 nice 时改为普通调度、降这么多优先级
-    （评测放在协同采集机上时用，那台 CPU 一直被采集占满，空闲调度会排不上，决策记录 198）。"""
+    """在支持的系统上降低评测进程及子进程的 CPU 优先级。"""
+    if not hasattr(os, "nice"):
+        return
     if nice is not None:
         os.nice(nice)
         return
@@ -144,9 +125,6 @@ def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
 
 def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     _idle_priority(cfg.eval_nice)
-    why = _cpu_cap(cfg.eval_cpu_cores)
-    if why:
-        print(f"评测：无法设置 CPU 上限（{why}），只靠空闲调度", flush=True)
     torch.set_num_threads(1)
     alive = _Alive(stop_event, os.getppid())
     net = PolicyValueNet(cfg.model).eval()
@@ -177,14 +155,14 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
     combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
     eval_seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
     done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # 续训后不重复评测同一版本
-    # 固定考卷（tools/exam_build.py 生成 exam.json，2026-10-26 起）：每 exam_every 版用贪心把冻结的 Boss 局面各打一遍，结果写 exam.jsonl
+    # 每隔 exam_every 个版本贪心评估已有的固定 Boss 局面，结果写入 exam.jsonl。
     exam = (_read_json(run_dir / "exam.json") or {}).get("items") or []
     last_exam = max((r.get("version", -10**9) for r in _read_jsonl(run_dir / "exam.jsonl")), default=-10**9)
     while not alive.is_set():
         if time.time() - last < cfg.eval_every_s:
             time.sleep(2)
             continue
-        # 运行目录里有 PAUSE 时不开新一轮（千种子复测在同一台机器上跑时由 retest.sh 放上、测完删掉，两者不互相拖慢，决策记录 199）
+        # 运行目录里有 PAUSE 时暂缓开始新一轮评测。
         if (run_dir / "PAUSE").exists():
             time.sleep(5)
             continue
@@ -329,7 +307,7 @@ def _keep_runs(d: Path, snapshot: str, version: int, seeds: list, runs: list[dic
 
 
 def _seed_set(cfg, eval_seeds: list) -> str:
-    """这一轮评测的种子口径：EVAL000…、384 个分层 RT 种子（决策记录 198），或种子池（remote_eval.py 按池名设 eval_seed_set，决策记录 240）。"""
+    """生成日志所用的评测种子集名称。"""
     if not cfg.eval_seeds:
         return "EVAL"
     return getattr(cfg, "eval_seed_set", None) or f"{len(eval_seeds)} 个分层 RT 种子"
@@ -638,7 +616,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
     all_dir：给定时每局整局（不论输赢）另存一份回放到这里（评测的 eval_replay_all，给胜率模型攒数据，决策记录 175）。
     policy：不用贪心时的出手方式（采样拆分评测，决策记录 197）：{"temp": 温度（>0 时按 softmax(logits / 温度) 采样）,
     "explore": 强制探索的 explore_probs（整局的局外决策照训练的办法改选）, "seed": 随机数种子,
-    "boss3_snap": 为真时整局打到第三幕第一个 Boss 时记下开打前的快照与两个 Boss（结果的 boss3 项，双 Boss 诊断卷取题用，tools/boss3_exam.py），
+    "boss3_snap": 为真时在结果的 boss3 项记录第三幕首个 Boss 的战前快照与两位 Boss，
     "boss_snaps": 为真时另记第一、二幕 Boss 开打前的快照（结果的 boss1、boss2 项，取法同 boss3；树搜索在前两幕 Boss 上评测取题用），
     "mode_as": 网络输入的对局模式一律换成这个（引擎照常按原模式打；模式一致性对照，决策记录 204），
     "mode_cmp": 每步另用这个模式再算一遍，累计到 policy["_cmp"]：[步数, 两种模式贪心动作相同的步数, KL(原模式 ‖ 对照模式) 之和],
@@ -654,7 +632,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
     boss_snaps: dict[int, dict] = {}     # boss_snaps：第一、二幕 Boss 开打前的快照（结果的 boss1、boss2 项）
     stage2: set[int] = set()     # 连打（spec 带 next_encounter）打到了第二场的引擎（头部 23 为本幕已打赢的 Boss 数）
     log = open(os.path.join(os.path.dirname(loop_log), "engine.log"), "ab") if loop_log else subprocess.DEVNULL
-    with VecEnv(envs, log=log, engine="csharp") as env:     # 评测始终用游戏本体（准绳），不随采集换引擎
+    with VecEnv(envs, log=log) as env:
         start_hp, mode_of, kind_of, steps, recent, req_of, last, combats, choices, offers, routes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
         ancients: dict[int, dict] = {}
         relics: dict[int, dict] = {}        # 跳过遗物的探针：(层, 界面, 遗物) → [幕, 0 提供 / 1 拿了 / 2 跳过]

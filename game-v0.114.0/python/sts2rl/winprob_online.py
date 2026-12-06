@@ -3,7 +3,7 @@
 势能 Φ(s) = 系数 × 胜率模型预测的通关概率；整局里每一步的奖励加 Φ(下一步) − Φ(这一步)，对局结束时 Φ = 0，
 整局合计 = −Φ(开局)，与策略无关，所以不改变最优策略（基于势能的塑形），只把“这一步让通关更可能还是更不可能”提前告诉策略。
 
-模型与特征同 tools/winprob/winprob.py（离线训练的实时胜率模型，直播侧栏用），离线训好的权重可以直接载入当初始值；
+已有的兼容胜率模型权重可用作初始值。
 特征直接从观测算（不经回放的 describe），牌组在战斗中沿用最近一次战斗外的（carry）。在线训练只用通关头：
 标签是这一局最后有没有通关（训练整局按概率采样，比贪心评测的胜率低）。
 """
@@ -41,7 +41,7 @@ def deck_of(o) -> list[int] | None:
 
 
 def features(o, deck: list[int], n_up: int = 0) -> tuple[list[float], dict[str, list[int]]]:
-    """一个观测 → (数值特征, 各袋子的词表编号)，与 tools/winprob/winprob.py 的 featurize_step 同义。
+    """从观测提取数值特征及按种类分组的词表编号。
     n_up 为牌组里升级过的张数（与 deck 一起在战斗外记下）。"""
     ti, tf = o.tok_ints, o.tok_feats
     kind, vid, zone, owner = ti[:, 0], ti[:, 1], ti[:, 2], ti[:, 3]
@@ -96,7 +96,7 @@ def collate(rows: list[tuple[list[float], dict]], device) -> dict:
 
 
 class WinProb(nn.Module):
-    """同 tools/winprob/winprob.py 的 WinProb（参数名一致，离线权重可直接载入）。"""
+    """接收各类实体 ID 和数值特征的胜率网络。"""
 
     def __init__(self, vocab_size: int = 2304, d: int = 16, hidden: int = 64, dropout: float = 0.0):
         super().__init__()

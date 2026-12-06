@@ -1,4 +1,4 @@
-"""Check mixed-timeline GAE and actual PPO updates on all three policies."""
+"""Check expert-specific GAE and actual PPO updates on all three policies."""
 from copy import deepcopy
 from dataclasses import replace
 from math import ceil, isfinite
@@ -18,42 +18,95 @@ from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, EntityModelConfig, ResourceModel
 from sts2rl.group_rollout import GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyConfig, MapPolicyModel
-from sts2rl.routed_rollout import EMPTY_PATH, EpisodeTrajectory, PolicyVersions, RolloutStep, StepType
+from sts2rl.routed_rollout import EMPTY_PATH, EpisodeTrajectory, PolicyVersions, RolloutStep, StepType, _Episode
 from sts2rl.routed_trainer import PPOConfig, RoutedPPOConfig, RoutedPPOTrainer, decision_gae
 from sts2rl.terminal_reward import GameResult, terminal_rewards
 
 
-def timeline_observation(step: int, done: bool = False) -> Obs:
+def timeline_observation(step: int, done: bool = False, *, in_combat: bool = False, combats_won: int = 0) -> Obs:
     header = np.zeros(HEADER_INTS, np.int32)
     header[4:6] = done
+    header[11:13] = in_combat, combats_won
     header[13] = step
     empty = np.empty((0, 0))
     return Obs(header, empty, empty, empty, empty, empty)
 
 
+def gae_step(time: int, role: ModelRole, value: float, *, gamma: float = 1., gae_lambda: float = 1., **fields) -> RolloutStep:
+    return RolloutStep(timeline_observation(time), EMPTY_PATH, (True,), 0, 0., value, role, "episode",
+                       time, time, 1, gamma=gamma, gae_lambda=gae_lambda, **fields)
+
+
 class DecisionGAETest(unittest.TestCase):
-    def test_per_step_gae_crosses_plan_execution_and_model_boundaries(self) -> None:
+    def test_records_battle_boundary_from_engine_state(self) -> None:
+        combat = ModelRole.COMBAT
+        collector_episode = _Episode(torch.Generator())
+        states = (
+            timeline_observation(0, in_combat=True, combats_won=8),
+            timeline_observation(1, in_combat=True, combats_won=8),
+            timeline_observation(2, in_combat=True, combats_won=9),
+            timeline_observation(3, combats_won=9),
+        )
+        for index, (before, after) in enumerate(zip(states, states[1:])):
+            collector_episode.pending = replace(gae_step(index, combat, 0.), observation=before)
+            collector_episode.receive(after)
+        self.assertEqual([step.battle_ended for step in collector_episode.steps], [False, True, True])
+
+    def test_combat_bootstraps_at_each_battle_exit(self) -> None:
+        combat, resource, _ = ModelRole
+        steps = (
+            gae_step(0, combat, .125),
+            gae_step(1, combat, .25, battle_ended=True),
+            gae_step(2, resource, .75),
+            gae_step(3, combat, .5, battle_ended=True),
+            gae_step(4, combat, -.25),
+            gae_step(5, combat, .5, reward=-1., terminated=True, battle_ended=True),
+        )
+        episode = EpisodeTrajectory("episode", steps, timeline_observation(6, done=True), "game_over")
+        first, second, last = decision_gae(episode)[combat]
+        self.assertEqual([chain.steps for chain in (first, second, last)], [steps[:2], steps[3:4], steps[4:]])
+        np.testing.assert_array_equal(first.advantages, (.625, .5))
+        np.testing.assert_array_equal(first.returns, (.75, .75))
+        np.testing.assert_array_equal(second.returns, (-.25,))
+        np.testing.assert_array_equal(last.returns, (-1., -1.))
+
+    def test_resource_folds_rewards_and_discounts_at_environment_rate(self) -> None:
         combat, resource, map_role = ModelRole
-        versions = PolicyVersions(1, 2, 3)
-        sequence = [(0, map_role, .25), (0, map_role, .5), (0, map_role, 1.),
-                    (1, combat, 2.), (2, resource, 1.)]
-        steps = tuple(RolloutStep(
-            timeline_observation(time), EMPTY_PATH, (True,), 0, 0., value, role, "episode", time, i, versions[role],
-            step_type=StepType.VIRTUAL if i < 2 else StepType.ENVIRONMENT,
-            gamma=1. if i < 2 else .5, gae_lambda=1. if i < 2 else .5,
-            reward=3. if i == 4 else 0., terminated=i == 4,
-        ) for i, (time, role, value) in enumerate(sequence))
-        episode = EpisodeTrajectory("episode", steps, timeline_observation(3, done=True), "game_over")
-        trajectory = decision_gae(episode)
-        np.testing.assert_array_equal(trajectory.rewards, (0., 0., 0., 0., 3.))
-        np.testing.assert_allclose(trajectory.advantages, (.5, .25, -.25, -1., 2.))
-        np.testing.assert_allclose(trajectory.returns, (.75, .75, .75, 1., 3.))
-        shorter_trace = replace(episode, steps=(replace(steps[0], gae_lambda=.5), *steps[1:]))
-        self.assertEqual(decision_gae(shorter_trace).advantages[0], .375)
-        truncated = replace(episode, termination="step_limit", steps=steps[:3], bootstrap_value=2.)
-        np.testing.assert_array_equal(decision_gae(truncated).returns, (1., 1., 1.))
-        with self.assertRaisesRegex(ValueError, "截断自举价值"):
-            decision_gae(replace(truncated, bootstrap_value=None))
+        steps = (
+            gae_step(0, resource, 1., reward=1., gamma=.5, gae_lambda=.5),
+            gae_step(1, combat, 99., reward=2., gamma=.25, gae_lambda=0., battle_ended=True),
+            gae_step(2, map_role, 100., step_type=StepType.VIRTUAL, gae_lambda=0.),
+            gae_step(2, map_role, 99., reward=4., gamma=.5, gae_lambda=0.),
+            gae_step(3, resource, 2., reward=3., gamma=.5),
+            gae_step(4, combat, 99., reward=8., gamma=.25, terminated=True, battle_ended=True),
+        )
+        episode = EpisodeTrajectory("episode", steps, timeline_observation(5, done=True), "game_over")
+        chain, = decision_gae(episode)[resource]
+        self.assertEqual(chain.steps, (steps[0], steps[4]))
+        np.testing.assert_array_equal(chain.rewards, (2.5, 7.))
+        np.testing.assert_array_equal(chain.returns, (2.78125, 7.))
+        undiscounted = replace(episode, steps=tuple(replace(step, gamma=1., gae_lambda=1.) for step in steps))
+        chain, = decision_gae(undiscounted)[resource]
+        np.testing.assert_array_equal(chain.rewards, (7., 11.))
+        np.testing.assert_array_equal(chain.returns, (18., 11.))
+
+    def test_map_keeps_virtual_steps_and_execution_in_the_same_chain(self) -> None:
+        combat, resource, map_role = ModelRole
+        steps = (
+            gae_step(0, map_role, .25, gae_lambda=.5, step_type=StepType.VIRTUAL),
+            gae_step(0, map_role, .5, gae_lambda=.5, step_type=StepType.VIRTUAL),
+            gae_step(0, map_role, 1., gamma=.5, gae_lambda=.75),
+            gae_step(1, combat, 50., gamma=.5, reward=2., battle_ended=True),
+            gae_step(2, resource, 60., gamma=.5, reward=4.),
+            gae_step(3, map_role, 2., gae_lambda=.5, step_type=StepType.VIRTUAL),
+            gae_step(3, map_role, 3., gamma=.5, gae_lambda=.75),
+            gae_step(4, resource, 70., reward=8., terminated=True),
+        )
+        episode = EpisodeTrajectory("episode", steps, timeline_observation(5, done=True), "game_over")
+        chain, = decision_gae(episode)[map_role]
+        self.assertEqual(chain.steps, (*steps[:3], *steps[5:7]))
+        np.testing.assert_array_equal(chain.rewards, (0., 0., 2., 0., 4.))
+        np.testing.assert_array_equal(chain.returns, (1.09765625, 1.6953125, 2.390625, 3.5, 4.))
 
 
 class CombatSILTest(unittest.TestCase):

@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from .combat_sil import CombatReplayBuffer, CombatSILConfig, CombatSILStats, SILUpdateStats, update_combat_sil
-from .decision_router import ModelRole
+from .decision_router import ModelRole, route_decision
 from .entity_models import CombatModel, ResourceModel
 from .group_rollout import GroupRollout, GroupRolloutCollector
 from .map_policy import MapPolicyModel
@@ -93,22 +93,57 @@ class DecisionGAE:
     returns: np.ndarray
 
 
-def decision_gae(episode: EpisodeTrajectory) -> DecisionGAE:
-    """Compute targets in chronological order before routing samples to optimizers."""
+def _chain_gae(steps: tuple[RolloutStep, ...], indices: list[int], end: int, boot: float) -> DecisionGAE:
+    chain = tuple(steps[i] for i in indices)
+    rewards = np.empty(len(chain), dtype=np.float32)
+    discounts = np.empty_like(rewards)
+    for i, (start, stop) in enumerate(zip(indices, (*indices[1:], end), strict=True)):
+        reward, discount = 0.0, 1.0
+        # Keep the original discount clock across all transitions in this interval.
+        for step in steps[start:stop]:
+            reward += discount * step.reward
+            discount *= 0.0 if step.terminated else step.gamma
+        rewards[i], discounts[i] = reward, discount
+
+    values = np.array([step.old_value for step in chain], dtype=np.float32)
+    lambdas = np.array([step.gae_lambda for step in chain], dtype=np.float32)
+    advantages, returns = gae(values, rewards, discounts, lambdas, boot=boot)
+    return DecisionGAE(chain, rewards, advantages, returns)
+
+
+def decision_gae(episode: EpisodeTrajectory) -> dict[ModelRole, list[DecisionGAE]]:
+    """Build one chain per battle and one per episode for each of Resource and Map."""
     steps = episode.steps
+    cutoff_role = None
     if episode.termination == "game_over" and steps and steps[-1].terminated:
         boot = 0.0
-    elif episode.termination == "step_limit" and episode.bootstrap_value is not None:
+    elif (episode.termination == "step_limit" and episode.bootstrap_value is not None
+          and episode.final_observation is not None):
         boot = episode.bootstrap_value
+        cutoff_role = route_decision(episode.final_observation)
     else:
         raise ValueError(f"轨迹 {episode.episode_id} 缺少真实终局或截断自举价值")
-    values = np.fromiter((step.old_value for step in steps), dtype=np.float32, count=len(steps))
-    rewards = np.array([step.reward for step in steps], dtype=np.float32)
-    discounts = np.array([step.gamma for step in steps], dtype=np.float32)
-    lambdas = np.array([step.gae_lambda for step in steps], dtype=np.float32)
-    terminated = np.array([step.terminated for step in steps], dtype=bool)
-    advantages, returns = gae(values, rewards, discounts, lambdas, boot=boot, terminated=terminated)
-    return DecisionGAE(steps, rewards, advantages, returns)
+
+    targets: dict[ModelRole, list[DecisionGAE]] = {role: [] for role in ModelRole}
+    pending: dict[ModelRole, list[int]] = {role: [] for role in ModelRole}
+    combat = ModelRole.COMBAT
+    for index, step in enumerate(steps):
+        pending[step.model].append(index)
+        if step.battle_ended and pending[combat]:
+            end = index + 1
+            exit_value = steps[end].old_value if end < len(steps) else boot
+            targets[combat].append(_chain_gae(steps, pending[combat], end, exit_value))
+            pending[combat].clear()
+
+    for role, indices in pending.items():
+        end, end_value = len(steps), boot
+        if indices and episode.termination == "step_limit" and role != cutoff_role:
+            # Use the last observed decision of this role as the endpoint.
+            end = indices.pop()
+            end_value = steps[end].old_value
+        if indices:
+            targets[role].append(_chain_gae(steps, indices, end, end_value))
+    return targets
 
 
 @dataclass(frozen=True)
@@ -240,10 +275,10 @@ class RoutedPPOTrainer:
                     raise ValueError(f"轨迹 {episode.episode_id} 混入其他策略版本")
                 episodes.append(episode)
 
-        trajectories = [decision_gae(episode) for episode in episodes]
-        all_steps = tuple(step for trajectory in trajectories for step in trajectory.steps)
-        all_advantages = np.concatenate([trajectory.advantages for trajectory in trajectories])
-        all_returns = np.concatenate([trajectory.returns for trajectory in trajectories])
+        trajectories: dict[ModelRole, list[DecisionGAE]] = {role: [] for role in ModelRole}
+        for episode in episodes:
+            for role, chains in decision_gae(episode).items():
+                trajectories[role].extend(chains)
         iteration = self._completed_iterations + 1
         historical = self._combat_replay.historical(iteration)
         expired = len(self._combat_replay) - len(historical)
@@ -254,14 +289,15 @@ class RoutedPPOTrainer:
         stats = {}
         optimizer_states = {}
         try:
-            for role in ModelRole:
-                indices = [i for i, step in enumerate(all_steps) if step.model == role]
-                steps = tuple(all_steps[i] for i in indices)
-                if not steps:
+            for role, chains in trajectories.items():
+                if not chains:
                     stats[role] = PPOStats(samples=0)
                     continue
+                steps = tuple(step for chain in chains for step in chain.steps)
+                advantages = np.concatenate([chain.advantages for chain in chains])
+                returns = np.concatenate([chain.returns for chain in chains])
                 optimizer_states[role] = deepcopy(self._optimizers[role].state_dict())
-                stats[role] = self._update_model(role, steps, all_advantages[indices], all_returns[indices], versions)
+                stats[role] = self._update_model(role, steps, advantages, returns, versions)
             combat = ModelRole.COMBAT
             budget = self._sil_credit + stats[combat].updates * sil_config.replay_update_ratio if sil_config.enabled else 0.0
             batches = int(budget)
@@ -281,7 +317,9 @@ class RoutedPPOTrainer:
             raise
         self._policies = next_policies
         self._completed_iterations = iteration
-        self._environment_interactions += sum(step.step_type == StepType.ENVIRONMENT for step in all_steps)
+        self._environment_interactions += sum(
+            step.step_type == StepType.ENVIRONMENT for episode in episodes for step in episode.steps
+        )
         for role in ModelRole:
             self._optimizer_steps[role] += stats[role].updates
         self._optimizer_steps[combat] += replay_stats.updates

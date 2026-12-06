@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import sys
 import time
@@ -29,8 +30,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common as C  # noqa: E402
-from sts2env.env import Sts2Env  # noqa: E402
+from common import combat_spec  # noqa: E402
+from sts2env.env import DEFAULT_DLL, Sts2Env  # noqa: E402
 
 
 def same_obs(a, b) -> str | None:
@@ -61,20 +62,24 @@ def rollout(env: Sts2Env, slot: int, seed: int, first: int, m: int, rng: random.
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dll", default=str(C.DLL_CLONE))
+    ap.add_argument("--dll", type=Path, default=DEFAULT_DLL)
     ap.add_argument("--episodes", type=int, default=6)
     ap.add_argument("--k", type=int, default=4, help="每个决策点分几个推演")
     ap.add_argument("--m", type=int, default=8, help="每个推演走候选之后再走几步")
     ap.add_argument("--every", type=int, default=3, help="主线每隔几步推演一次")
-    ap.add_argument("--nice", type=int, default=10)
+    ap.add_argument("--nice", type=int, default=10 if hasattr(os, "nice") else 0)
     a = ap.parse_args()
-    C.be_nice(a.nice)
-    main_env, plain = Sts2Env(Path(a.dll)), Sts2Env(Path(a.dll))
+    if a.nice and hasattr(os, "nice"):
+        try:
+            os.nice(a.nice)
+        except OSError:
+            pass
+    main_env, plain = Sts2Env(a.dll), Sts2Env(a.dll)
     chars = ["DEFECT", "FOOL", "REGENT"]
     bad, n_steps, n_roll, t_roll = 0, 0, 0, 0.0
     t0 = time.time()
     for ep in range(a.episodes):
-        spec = C.combat_spec(ep, "random", chars[ep % len(chars)])
+        spec = combat_spec(ep, chars[ep % len(chars)])
         o, q = main_env.reset_combat(spec), plain.reset_combat(spec)
         rng, rr = random.Random(f"main{ep}"), random.Random(f"roll{ep}")
         t = 0

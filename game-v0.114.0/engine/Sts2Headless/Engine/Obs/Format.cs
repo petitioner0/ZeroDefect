@@ -64,7 +64,7 @@ public sealed partial class Observation
     /// 遗物本回合已触发，格式 21/23 的候选与预演口径，荆棘反伤），加格式 22 的灾厄 12–13（塔罗“死亡”给 75 灾厄），再加 Fool 专属（V24）：
     /// 战斗计数子类型 4（箭矢、旋律、本场生成的悲伤，AddFoolStats）；扎穿（ImpaledPower）能力记录 12 扎着几支箭、13 全部拔出还要打几段；
     /// 射击牌（标签 Shoot）没有可用的箭时伤害预览为 0（ArrowCmd 没箭时整张牌不生效），钉住对没被扎穿的目标伤害为 0；弹跳（Bounce）同流星锤记下回合回手。
-    /// 只对 Fool 输出；其余五个角色的帧不变（tools/engine_equal.py 核对）。
+    /// 该格式的扩展只用于 Fool。
     /// </summary>
     public const int FormatFool = 24;
     /// <summary>
@@ -97,7 +97,6 @@ public sealed partial class Observation
     /// 虚无牌回合末消耗、奥斯提替玩家挨打与亡灵精通进回合结束预演、奥斯提出手的伤害预览、战斗计数子类型 3。格式 23 起的回合结束预演分支按格式 22 的口径带上奥斯提与召唤（Loss22）。
     /// 起因：V22 原来只在格式 22 为真，铁甲战士要格式 27 就会丢掉格式 22 的内容，用格式 22 又没有格式 23–27 的内容。
     /// 2026-11-17 起铁甲战士默认是这个格式，亡灵契约师同日稍后也改为默认 28（亡灵契约师决策记录第 2 条）。reset 带 "obs_format": 22、27 仍可要旧格式，那两个格式的帧不变。
-    /// （AlphaDefect 快照：亡灵契约师的默认 28 取自亡灵契约师训练线；铁甲战士训练线上它仍是 22。）
     /// </summary>
     public const int FormatIron2 = 28;
     /// <summary>格式 27、28 的每条记录特征数（格式 26 及以前为 TokFeats = 20）。</summary>

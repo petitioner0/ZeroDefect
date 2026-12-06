@@ -111,6 +111,7 @@ class RolloutStep:
     gamma: float = 1.0
     gae_lambda: float = 0.99
     terminated: bool = False
+    battle_ended: bool = False
 
     @property
     def candidates(self) -> tuple:
@@ -210,7 +211,12 @@ class _Episode:
     def receive(self, obs: Obs) -> None:
         step = self.pending
         if step is not None:
-            self.record(replace(step, terminated=obs.done and not obs.stuck))
+            terminated = obs.done and not obs.stuck
+            # A win can lead straight into another fight before the next decision.
+            battle_ended = step.observation.in_combat and (
+                terminated or not obs.in_combat or obs.combats_won != step.observation.combats_won
+            )
+            self.record(replace(step, terminated=terminated, battle_ended=battle_ended))
             self.environment_steps += 1
             if step.selected_path is not None:
                 self.path = _ActivePath.after_move(step, step.selected_path)
