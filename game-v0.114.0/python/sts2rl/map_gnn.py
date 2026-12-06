@@ -81,6 +81,9 @@ class MapTopology:
     def __hash__(self) -> int:
         return self._hash
 
+    def rows_for(self, node_ids: Iterable[NodeId]) -> tuple[int, ...]:
+        return tuple(self._rows[node_id] for node_id in node_ids)
+
 
 @dataclass(frozen=True)
 class TopologyEmbeddings:
@@ -92,7 +95,7 @@ class TopologyEmbeddings:
 
     def for_next_nodes(self, next_node_ids: Iterable[NodeId]) -> Tensor:
         """One row per candidate, addressed by its immediate destination."""
-        rows = [self.topology._rows[node_id] for node_id in next_node_ids]
+        rows = self.topology.rows_for(next_node_ids)
         return self.values.index_select(0, self.values.new_tensor(rows, dtype=torch.long))
 
 

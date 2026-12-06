@@ -195,9 +195,13 @@ class RoutedPPOTrainer:
 
     def __init__(self, combat: CombatModel, resource: ResourceModel, map_model: MapPolicyModel, *,
                  config: RoutedPPOConfig = RoutedPPOConfig(), versions: PolicyVersions = PolicyVersions(0, 0, 0),
-                 seed: int | None = None, rollout_device: torch.device | str | None = None, bf16: bool = False) -> None:
+                 seed: int | None = None, rollout_device: torch.device | str | None = None,
+                 map_rollout_device: torch.device | str | None = None, map_cuda_graphs: bool = False,
+                 bf16: bool = False) -> None:
         self.config = config
         self._rollout_device = rollout_device
+        self._map_rollout_device = map_rollout_device
+        self._map_cuda_graphs = map_cuda_graphs
         self.bf16 = bf16
         self._models = {ModelRole.COMBAT: combat, ModelRole.RESOURCE: resource, ModelRole.MAP: map_model}
         for role in ModelRole:
@@ -241,6 +245,7 @@ class RoutedPPOTrainer:
     def _capture(self, versions: PolicyVersions) -> RolloutPolicies:
         return RolloutPolicies(self._models[ModelRole.COMBAT], self._models[ModelRole.RESOURCE],
                                self._models[ModelRole.MAP], versions, device=self._rollout_device,
+                               map_device=self._map_rollout_device, map_cuda_graphs=self._map_cuda_graphs,
                                environment_discounts={role: (self.config[role].gamma, self.config[role].gae_lambda)
                                                       for role in ModelRole},
                                lambda_plan=self.config.lambda_plan)

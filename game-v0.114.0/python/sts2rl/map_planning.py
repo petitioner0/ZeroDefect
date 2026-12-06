@@ -41,18 +41,15 @@ class PlannedPath:
     node_type_ids: tuple[ContentId, ...]
 
 
-class PlanningGraph:
-    def __init__(self, observation: Obs | MapPolicyObservation, topology: MapTopology, max_length: int) -> None:
-        frame = MapPolicyObservation.from_frame(observation) if isinstance(observation, Obs) else observation
-        map_obs = frame.map
-        if map_obs.boss_node_id is None:
-            raise ValueError("地图规划需要格式 32 的地图决策帧")
+class PlanningRules:
+    """Static transitions and local paths shared by roots on one Act map."""
+
+    def __init__(self, topology: MapTopology, boss: NodeId, flying: bool) -> None:
         self.topology = topology
-        self.boss = map_obs.boss_node_id
-        nodes = {node.node_id: node for node in topology.nodes}
+        self.boss = boss
+        self.nodes = {node.node_id: node for node in topology.nodes}
         self._types = {node.node_id: node.node_type_id for node in topology.nodes}
         boss_type = self._types[self.boss]
-        free_uses = map_obs.free_travel_uses
         layers = defaultdict(list)
         for node in topology.nodes:
             if node.node_type_id != boss_type:
@@ -61,9 +58,9 @@ class PlanningGraph:
         minimum_cost = {self.boss: 0}
         for node in topology.nodes:
             ordinary = node.successor_ids
-            if any(nodes[child].layer != node.layer + 1 for child in ordinary):
+            if any(self.nodes[child].layer != node.layer + 1 for child in ordinary):
                 raise ValueError("地图连线必须指向下一层")
-            extra = () if not free_uses or node.node_type_id == boss_type else (
+            extra = () if not flying or node.node_type_id == boss_type else (
                 child for child in layers[node.layer + 1] if child not in ordinary
             )
             edges = tuple((child, 0) for child in ordinary) + tuple((child, 1) for child in extra)
@@ -72,35 +69,79 @@ class PlanningGraph:
             if reachable:
                 minimum_cost[node.node_id] = min(cost + minimum_cost[child] for child, cost in reachable)
         self._minimum_cost = minimum_cost
+        self._successor_cache: dict[ReachableNodes, tuple[MapChoice, ...]] = {}
+        self._path_cache: dict[tuple[ContentId, ReachableNodes, int], tuple[tuple[ContentId, ...], ...]] = {}
+        self._index_cache: dict[ReachableNodes, tuple[int, ...]] = {}
 
-        current = next((node.node_id for node in map_obs.nodes if node.current), None)
+    def first_choices(self, current: NodeId | None, legal_nodes: tuple[NodeId, ...],
+                      free_uses: int, max_length: int) -> tuple[MapChoice, ...]:
         legal = dict(self._edges[current]) if current is not None else {}
         first = []
-        for node in frame.legal_nodes:
+        for node in legal_nodes:
             if current is not None and node not in legal:
                 continue
             remaining = free_uses - legal.get(node, 0)
-            if minimum_cost.get(node, float("inf")) <= remaining:
+            if self._minimum_cost.get(node, float("inf")) <= remaining:
                 first.append(MapChoice(node, self._types[node], ((node, remaining),)))
         if not first:
             raise ValueError("当前地图没有可延伸到最终 Boss 的首跳")
-        if any(nodes[self.boss].layer - nodes[choice.token].layer + 1 > max_length for choice in first):
+        if any(self.nodes[self.boss].layer - self.nodes[choice.token].layer + 1 > max_length for choice in first):
             raise ValueError(f"完整路径超出地图策略上限 {max_length}")
-        self._first = tuple(first)
+        return tuple(first)
 
-    @property
-    def initial(self) -> MapDecision:
-        return MapDecision(self, (), self._first)
-
-    def _successors(self, reachable: ReachableNodes) -> tuple[MapChoice, ...]:
+    def successors(self, reachable: ReachableNodes) -> tuple[MapChoice, ...]:
+        cached = self._successor_cache.get(reachable)
+        if cached is not None:
+            return cached
         by_type = defaultdict(set)
         for node, remaining in reachable:
             for child, cost in self._edges[node]:
                 budget = remaining - cost
                 if budget >= self._minimum_cost[child]:
                     by_type[self._types[child]].add((child, budget))
-        return tuple(MapChoice(kind, kind, tuple(sorted(destinations)))
-                     for kind, destinations in sorted(by_type.items()))
+        choices = tuple(MapChoice(kind, kind, tuple(sorted(destinations)))
+                        for kind, destinations in sorted(by_type.items()))
+        self._successor_cache[reachable] = choices
+        return choices
+
+    def indices(self, reachable: ReachableNodes) -> tuple[int, ...]:
+        cached = self._index_cache.get(reachable)
+        if cached is None:
+            cached = self.topology.rows_for(dict.fromkeys(node for node, _ in reachable))
+            self._index_cache[reachable] = cached
+        return cached
+
+    def lookahead(self, choice: MapChoice, depth: int) -> tuple[tuple[ContentId, ...], ...]:
+        key = (choice.node_type, choice.reachable, depth)
+        cached = self._path_cache.get(key)
+        if cached is not None:
+            return cached
+        if depth == 1 or choice.node_ids == (self.boss,):
+            paths = ((choice.node_type,),)
+        else:
+            paths = tuple((choice.node_type, *suffix)
+                          for successor in self.successors(choice.reachable)
+                          for suffix in self.lookahead(successor, depth - 1))
+        self._path_cache[key] = paths
+        return paths
+
+
+class PlanningGraph:
+    def __init__(self, observation: Obs | MapPolicyObservation, topology: MapTopology, max_length: int, *,
+                 rules: PlanningRules | None = None) -> None:
+        frame = MapPolicyObservation.from_frame(observation) if isinstance(observation, Obs) else observation
+        map_obs = frame.map
+        if map_obs.boss_node_id is None:
+            raise ValueError("地图规划需要格式 32 的地图决策帧")
+        self.topology = topology
+        self.boss = map_obs.boss_node_id
+        self.rules = rules if rules is not None else PlanningRules(topology, self.boss, bool(map_obs.free_travel_uses))
+        current = next((node.node_id for node in map_obs.nodes if node.current), None)
+        self._first = self.rules.first_choices(current, frame.legal_nodes, map_obs.free_travel_uses, max_length)
+
+    @property
+    def initial(self) -> MapDecision:
+        return MapDecision(self, (), self._first)
 
     def advance(self, decision: MapDecision, action: int) -> MapDecision:
         choice = decision.choices[action]
@@ -109,12 +150,8 @@ class PlanningGraph:
         if choice.node_ids == (self.boss,):
             # A singleton marks the deterministic real move. Its value conditions on the full plan.
             return MapDecision(self, prefix, (first,), first, choice.reachable, ready_to_execute=True)
-        return MapDecision(self, prefix, self._successors(choice.reachable), first, choice.reachable)
+        return MapDecision(self, prefix, self.rules.successors(choice.reachable), first, choice.reachable)
 
     def lookahead(self, choice: MapChoice, depth: int) -> tuple[tuple[ContentId, ...], ...]:
         """All distinct legal local type sequences within one next-position choice."""
-        if depth == 1 or choice.node_ids == (self.boss,):
-            return ((choice.node_type,),)
-        return tuple((choice.node_type, *suffix)
-                     for successor in self._successors(choice.reachable)
-                     for suffix in self.lookahead(successor, depth - 1))
+        return self.rules.lookahead(choice, depth)

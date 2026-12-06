@@ -163,6 +163,61 @@ class MapPolicyTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(parameter.grad).all())
             self.assertGreater(parameter.grad.abs().sum().item(), 0)
 
+    @torch.inference_mode()
+    def test_batched_topology_features_match_per_candidate_means(self) -> None:
+        obs = frame()
+        planner = graph(obs)
+        first = planner.initial
+        merged = planner.advance(first, 0)
+        finished = merged
+        while not finished.ready_to_execute:
+            finished = planner.advance(finished, 0)
+        extra = frame(first_rows=(4, 5, 6), current_row=3, boots=1)
+        tokens = extra.tok_ints.copy()
+        tokens[8, 1] = 4
+        extra = replace(extra, tok_ints=tokens)
+        decisions = (first, merged, finished, graph(extra).initial)
+        batch = collate_map_steps([obs, obs, obs, extra], decisions, 4)
+        expected = []
+        for decision in decisions:
+            encoded = self.model.gnn(decision.graph.topology)
+            zero = encoded.values.new_zeros(encoded.values.shape[-1])
+            origin = zero if decision.first_choice is None else encoded[decision.first_choice.token]
+            nodes = tuple(dict.fromkeys(node for node, _ in decision.position))
+            position = encoded.for_next_nodes(nodes).mean(0) if nodes else zero
+            expected.extend(torch.cat((encoded.for_next_nodes(choice.node_ids).mean(0), origin, position))
+                            for choice in decision.choices)
+        with patch.object(self.model.path_context, "forward", wraps=self.model.path_context.forward) as context:
+            self.model.score(batch)
+        features = context.call_args.args[0][:, -3 * CONFIG.gnn_hidden_size:]
+        torch.testing.assert_close(features, torch.stack(expected))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @torch.inference_mode()
+    def test_cuda_prefixes_and_graph_replay_match_eager(self) -> None:
+        observations = [frame(), frame(first_rows=(3,)), frame(first_rows=(4, 5, 6), current_row=3, boots=1)]
+
+        def plan(model):
+            return model.plan(observations, parameter_version=0,
+                              generators=[torch.Generator().manual_seed(i) for i in (11, 27, 84)])
+
+        def compare(actual, expected):
+            for a, b in zip(actual, expected, strict=True):
+                self.assertEqual(a.path, b.path)
+                for left, right in zip((*a.selections, a.execution), (*b.selections, b.execution), strict=True):
+                    self.assertEqual(left.action_index, right.action_index)
+                    torch.testing.assert_close(torch.tensor([left.log_prob, left.value]),
+                                               torch.tensor([right.log_prob, right.value]), atol=2e-5, rtol=2e-5)
+
+        cpu = plan(self.model)
+        self.model.cuda()
+        eager = plan(self.model)
+        compare(eager, cpu)
+        self.model.enable_cuda_graphs()
+        for _ in range(5):
+            compare(plan(self.model), eager)
+        self.assertGreater(self.model._score_graphs.hits, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,9 +78,11 @@ class ExperimentRolloutConfig:
 @dataclass(frozen=True)
 class RuntimeConfig:
     seed: int | None = 0
-    device: str = "cpu"
+    device: str = "cuda:0"
     threads: int = 1
     bf16: bool = False
+    map_rollout_device: str | None = None
+    map_cuda_graphs: bool = False
 
     def __post_init__(self) -> None:
         if self.threads < 1:

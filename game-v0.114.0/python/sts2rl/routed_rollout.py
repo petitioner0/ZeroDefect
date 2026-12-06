@@ -59,6 +59,7 @@ class RolloutPolicies:
 
     def __init__(self, combat: CombatModel, resource: ResourceModel, map_model: MapPolicyModel,
                  versions: PolicyVersions, *, device: torch.device | str | None = None,
+                 map_device: torch.device | str | None = None, map_cuda_graphs: bool = False,
                  environment_discounts: dict[ModelRole, tuple[float, float]] | None = None, lambda_plan: float = 1.0) -> None:
         if any(m.config.strategic_path_conditioning and m.config.strategic_path_length < map_model.config.path_max_length
                for m in (combat, resource)):
@@ -68,9 +69,13 @@ class RolloutPolicies:
         object.__setattr__(self, "environment_discounts", dict(environment_discounts) if environment_discounts is not None
                            else {role: (1.0, 0.99) for role in ModelRole})
         object.__setattr__(self, "lambda_plan", lambda_plan)
-        object.__setattr__(self, "_models", {
-            role: deepcopy(model).to(device=device).eval().requires_grad_(False) for role, model in models.items()
-        })
+        frozen = {}
+        for role, model in models.items():
+            target = map_device if role == ModelRole.MAP and map_device is not None else device
+            frozen[role] = deepcopy(model).to(device=target).eval().requires_grad_(False)
+        if map_cuda_graphs:
+            frozen[ModelRole.MAP].enable_cuda_graphs()
+        object.__setattr__(self, "_models", frozen)
 
 
 @dataclass(frozen=True)
@@ -285,7 +290,7 @@ class RoutedRolloutCollector:
                 cfg = model.config
                 graph = self._topology(obs, cfg.topology_cache_size)
                 decision = PlanningGraph(obs, graph, cfg.path_max_length).initial
-                batch = collate_map_steps([obs], [decision], cfg.lookahead_depth, device=device)
+                batch = collate_map_steps([obs], [decision], cfg.lookahead_depth, device=device, use_gnn=cfg.use_gnn)
                 _, value = model.score(batch, parameter_version=policies.versions[role])
             else:
                 context = episode.path.context if episode.path else EMPTY_PATH
@@ -484,7 +489,7 @@ def collate_ppo_steps(steps: tuple[RolloutStep, ...], model: PolicyModel, versio
     path = None
     if isinstance(model, MapPolicyModel):
         inputs = collate_map_steps(observations, [step.map_decision for step in steps],
-                                   model.config.lookahead_depth, device=device)
+                                   model.config.lookahead_depth, device=device, use_gnn=model.config.use_gnn)
     else:
         inputs = collate_entity_observations(observations, device=device)
         if model.config.strategic_path_conditioning:

@@ -85,7 +85,7 @@ factor = 0.5
 rollout_growth = 2.0
 
 [runtime]
-device = "cpu"
+device = "cuda:0"
 threads = 1
 bf16 = false
 seed = 175

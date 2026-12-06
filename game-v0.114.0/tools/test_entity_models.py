@@ -1,5 +1,5 @@
 """实体模型的候选掩码、引用、路径和参数隔离检查。无需启动引擎。"""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 import sys
 import unittest
@@ -11,11 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from sts2env import ActionKind, DecisionKind, Obs, TokenKind, Zone
 from sts2env.protocol import CAND_FEATS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS, TOK_PRIV, MapPathData
-from sts2rl.entity_models import CombatModel, ResourceModel, StrategicPath, collate_entity_observations
+from sts2rl.entity_models import (CombatModel, ResourceModel, StrategicPath, collate_combat_observations,
+                                  collate_entity_observations)
 from sts2rl.features import Ragged, collate_ragged
 from sts2rl.infer import decode_ragged, encode_ragged
 from sts2rl.model import ModelConfig, PolicyValueNet
-from sts2rl.policy_observation import CombatObservation, ResourceObservation
+from sts2rl.policy_observation import CombatObservation, ResourceObservation, _IDS, _TINKER_TYPES
 
 
 def combat_frame() -> Obs:
@@ -71,6 +72,49 @@ class EntityModelTest(unittest.TestCase):
         torch.manual_seed(7)
         cls.combat = CombatModel().eval()
         cls.resource = ResourceModel().eval()
+
+    def test_combat_arrays_match_reference_tokens_and_candidate_rows(self) -> None:
+        obs = combat_frame()
+        entities = np.array([
+            [TokenKind.GLOBAL, _IDS["CHARACTER.DEFECT"], Zone.NONE, -1, 3],
+            [TokenKind.CREATURE, 23, Zone.ALLY, -1, 0],
+            [TokenKind.CREATURE, 23, Zone.ENEMY, -1, 0],
+            [TokenKind.POWER, _IDS["POWER.IMPALED_POWER"], Zone.ENEMY, 2, 0],
+            [TokenKind.MOVE, 24, Zone.ENEMY, 2, 0],
+            [TokenKind.MOVE, 25, Zone.ENEMY, 2, 0],
+            [TokenKind.ORB, 26, Zone.ALLY, 1, 0],
+            [TokenKind.CARD, _IDS["CARD.CLAW"], Zone.DRAW, -1, 27],
+            [TokenKind.POWER, min(_TINKER_TYPES), Zone.DRAW, 7, 28],
+            [TokenKind.POWER, 29, Zone.DRAW, 7, 0],
+            [TokenKind.RELIC, 30, Zone.ALLY, 0, 0],
+            [TokenKind.POTION, 31, Zone.ALLY, 0, 0],
+            [TokenKind.CARD, 22, Zone.OFFER, -1, 0],
+            [TokenKind.SELECT_PROMPT, 32, Zone.NONE, -1, 33],
+            [TokenKind.POWER, 34, Zone.NONE, 13, 0],
+            [TokenKind.SELECTED_CARD, 22, Zone.OFFER, -1, 0],
+            [TokenKind.MAP_NODE, 35, Zone.NONE, -1, 0],
+        ], dtype=np.int32)
+        numbers = np.arange(len(entities) * TOK_FEATS, dtype=np.float32).reshape(len(entities), TOK_FEATS) / 17
+        numbers[4, 1] = 0
+        numbers[3, 8] = 1
+        candidates = np.array([[ActionKind.SELECT_CARD, 12, -1, 0, 0],
+                               [ActionKind.SELECT_CARD, 7, -1, 0, 0]], dtype=np.int32)
+        header = obs.header.copy()
+        header[1:4] = (DecisionKind.CARD_SELECT, len(entities), len(candidates))
+        header[11], header[16], header[17] = 1, 36, 37
+        select = replace(obs, header=header, tok_ints=entities, tok_feats=numbers, cand_ints=candidates,
+                         tok_priv=np.zeros((len(entities), TOK_PRIV), np.float32),
+                         cand_feats=np.zeros((len(candidates), CAND_FEATS), np.float32))
+        frames = [obs, select, with_candidates(select, slice(0, 0))]
+        paths = [(7,), (9, 8, 7), ()]
+        reference = collate_combat_observations([CombatObservation.from_frame(o, p) for o, p in zip(frames, paths)])
+        direct = collate_entity_observations(frames, paths=paths)
+        torch.testing.assert_close(asdict(direct), asdict(reference), rtol=0, atol=0)
+
+        outside = obs.cand_ints.copy()
+        outside[0, 1] = len(obs.tok_ints)
+        with self.assertRaises(KeyError):
+            collate_entity_observations([replace(obs, cand_ints=outside), obs])
 
     @torch.no_grad()
     def test_legacy_monolithic_policy_still_encodes_format_31_paths(self) -> None:

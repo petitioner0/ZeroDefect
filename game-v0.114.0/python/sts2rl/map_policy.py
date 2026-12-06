@@ -1,16 +1,19 @@
 """Autoregressive Current-to-Boss policy and per-prefix critic."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 
 from sts2env import EntityVocabulary, Obs
 
+from .map_cuda_graphs import MapScoreGraphs
 from .map_gnn import MapTopology, ReverseDAGGNN, RolloutTopologyCache, TopologyEmbeddings
-from .map_planning import MapDecision, PlannedPath, PlanningGraph
+from .map_planning import MapDecision, PlannedPath, PlanningGraph, PlanningRules
 from .policy_observation import MapPolicyObservation
 from .policy_tokens import EntityEncoderConfig, StateTokens, StrategicPath, TokenEncoder, pack_states
 
@@ -46,6 +49,14 @@ class MapPolicyConfig:
 
 
 @dataclass(frozen=True)
+class MapTopologyBatch:
+    graphs: tuple[MapTopology, ...]
+    members: Tensor
+    segments: Tensor
+    counts: Tensor
+
+
+@dataclass(frozen=True)
 class MapStepBatch:
     decisions: tuple[MapDecision, ...]
     prefixes: StrategicPath
@@ -55,6 +66,9 @@ class MapStepBatch:
     candidate_slots: Tensor
     path_rows: Tensor  # candidate owning each flattened local path
     path_counts: Tensor
+    state_rows: Tensor
+    topology: MapTopologyBatch | None
+    prefix_update: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -79,12 +93,31 @@ class MapPlan:
     execution: MapSelection
 
 
-def _path_tensor(paths: Sequence[tuple[int, ...]], device: torch.device | str | None) -> StrategicPath:
+def _padded_paths(paths: Sequence[tuple[int, ...]]) -> np.ndarray:
     width = max(map(len, paths), default=0)
-    ids = torch.tensor([(*path, *(0,) * (width - len(path))) for path in paths], device=device, dtype=torch.long)
-    ids = ids.reshape(len(paths), width)
-    lengths = torch.tensor([len(path) for path in paths], device=device, dtype=torch.long)
-    return StrategicPath(ids, torch.arange(width, device=device)[None, :] < lengths[:, None])
+    ids = np.full((len(paths), width), -1, dtype=np.int64)
+    for row, path in enumerate(paths):
+        ids[row, :len(path)] = path
+    return ids
+
+
+def _topology_segments(decisions: Sequence[MapDecision], graphs: tuple[MapTopology, ...]) -> tuple:
+    offsets = {}
+    offset = 0
+    for graph in graphs:
+        offsets[graph] = offset
+        offset += len(graph.nodes)
+    candidates, origins, positions = [], [], []
+    for decision in decisions:
+        graph = decision.graph.topology
+        base = offsets[graph]
+        indices = decision.graph.rules.indices
+        candidates.extend(tuple(base + index for index in indices(choice.reachable)) for choice in decision.choices)
+        origins.append(() if decision.first_choice is None else (base + graph.rows_for((decision.first_choice.token,))[0],))
+        positions.append(tuple(base + index for index in indices(decision.position)))
+    groups = candidates + origins + positions
+    return ([index for group in groups for index in group],
+            [segment for segment, group in enumerate(groups) for _ in group], [len(group) for group in groups])
 
 
 def collate_map_observations(observations: Sequence[MapPolicyObservation], *,
@@ -94,34 +127,47 @@ def collate_map_observations(observations: Sequence[MapPolicyObservation], *,
 
 
 def _collate_map_steps(decisions: Sequence[MapDecision], depth: int,
-                       device: torch.device | str | None) -> MapStepBatch:
+                       device: torch.device | str | None, state_rows: Sequence[int], *, use_gnn: bool,
+                       graphs: tuple[MapTopology, ...] = (), prefix_update: Sequence[int] | None = None) -> MapStepBatch:
     sizes = [len(decision.choices) for decision in decisions]
-    mask = torch.arange(max(sizes), device=device)[None, :] < torch.tensor(sizes, device=device)[:, None]
-    # Flatten on the host, avoiding a device synchronization for nonzero.
+    mask = np.arange(max(sizes))[None, :] < np.asarray(sizes)[:, None]
     rows = [row for row, size in enumerate(sizes) for _ in range(size)]
     slots = [slot for size in sizes for slot in range(size)]
     paths, owners, counts = [], [], []
-    for row, slot in zip(rows, slots):
-        decision = decisions[row]
-        local = () if decision.ready_to_execute else decision.graph.lookahead(decision.choices[slot], depth)
-        owners.extend([len(counts)] * len(local))
-        counts.append(len(local))
-        paths.extend(local)
-    return MapStepBatch(tuple(decisions), _path_tensor([d.prefix for d in decisions], device),
-                        _path_tensor(paths, device), mask,
-                        torch.tensor(rows, device=device), torch.tensor(slots, device=device),
-                        torch.tensor(owners, device=device, dtype=torch.long), torch.tensor(counts, device=device))
+    for decision in decisions:
+        for choice in decision.choices:
+            local = () if decision.ready_to_execute else decision.graph.lookahead(choice, depth)
+            owners.extend([len(counts)] * len(local))
+            counts.append(len(local))
+            paths.extend(local)
+    prefixes = _padded_paths([d.prefix for d in decisions]) if prefix_update is None else np.empty((0, 0), dtype=np.int64)
+    host_fields = [prefixes, _padded_paths(paths), mask,
+                   rows, slots, owners, counts, state_rows]
+    if use_gnn:
+        graphs = graphs or tuple(dict.fromkeys(d.graph.topology for d in decisions))
+        host_fields.extend(_topology_segments(decisions, graphs))
+    if prefix_update is not None:
+        host_fields.append(prefix_update)
+    arrays = [np.asarray(field, dtype=np.int64) for field in host_fields]
+    packed = torch.from_numpy(np.concatenate([field.reshape(-1) for field in arrays])).to(device=device)
+    fields = iter(part.reshape(field.shape) for part, field in zip(packed.split([x.size for x in arrays]), arrays))
+    prefix_ids, path_ids, action_mask, rows, slots, owners, counts, state_ids = (next(fields) for _ in range(8))
+    topology = MapTopologyBatch(graphs, next(fields), next(fields), next(fields)) if use_gnn else None
+    return MapStepBatch(tuple(decisions), StrategicPath(prefix_ids, prefix_ids >= 0),
+                        StrategicPath(path_ids, path_ids >= 0), action_mask.bool(),
+                        rows, slots, owners, counts, state_ids, topology, next(fields) if prefix_update is not None else None)
 
 
 def collate_map_steps(observations: Sequence[Obs], decisions: Sequence[MapDecision], lookahead_depth: int, *,
-                      device: torch.device | str | None = None) -> MapPolicyBatch:
+                      device: torch.device | str | None = None, use_gnn: bool = True) -> MapPolicyBatch:
     if len(observations) != len(decisions):
         raise ValueError("地图观测和规划决策的数量必须一致")
     unique = {}
     rows = [unique.setdefault(id(obs), (len(unique), obs))[0] for obs in observations]
+    steps = _collate_map_steps(decisions, lookahead_depth, device, rows, use_gnn=use_gnn)
     return MapPolicyBatch(collate_map_observations(
         [MapPolicyObservation.from_frame(obs) for _, obs in unique.values()], device=device),
-                          torch.tensor(rows, device=device), _collate_map_steps(decisions, lookahead_depth, device))
+                          steps.state_rows, steps)
 
 
 class MapEncoder(TokenEncoder):
@@ -185,6 +231,8 @@ class MapPolicyModel(nn.Module):
                                               content_embedding=self.state_encoder.content_embedding)
                     if cfg.use_gnn else None)
         self._rollout_cache = RolloutTopologyCache(self.gnn, max_maps=cfg.topology_cache_size) if self.gnn is not None else None
+        self._planning_rules: OrderedDict[tuple, PlanningRules] = OrderedDict()
+        self._score_graphs: MapScoreGraphs | None = None
         topology_width = cfg.gnn_hidden_size if cfg.use_gnn else 0
         width = cfg.path_hidden_size
         self.path_context = nn.Linear(cfg.state_hidden_size + width + 3 * topology_width, width)
@@ -203,21 +251,46 @@ class MapPolicyModel(nn.Module):
                         self._rollout_cache.get(graph, parameter_version=parameter_version))
                 for graph in dict.fromkeys(graphs)}
 
-    def _score(self, state: Tensor, batch: MapStepBatch,
-               topologies: dict[MapTopology, TopologyEmbeddings]) -> tuple[Tensor, Tensor]:
-        prefixes = self.path_transformer(batch.prefixes)
+    def _encode_paths(self, path: StrategicPath, context: Tensor | None, *, use_graphs: bool) -> Tensor:
+        if not use_graphs or self._score_graphs is None:
+            return self.path_transformer(path, context)
+        ids, mask = path.node_type_ids, path.valid_mask
+        count, width = ids.shape
+        bucket_count = min(1 << (count - 1).bit_length(), max(count, self.config.path_batch_size))
+        bucket_width = min(1 << (width - 1).bit_length(), self.config.path_max_length) if width else 0
+        pad = (0, bucket_width - width, 0, bucket_count - count)
+        if not width and bucket_count != count:
+            ids, mask = ids.new_empty((bucket_count, 0)), mask.new_empty((bucket_count, 0))
+        elif any(pad):
+            ids = torch.nn.functional.pad(ids, pad, value=-1)
+            mask = torch.nn.functional.pad(mask, pad)
+        inputs = (ids, mask)
+        if context is not None:
+            if bucket_count != count:
+                context = torch.nn.functional.pad(context, (0, 0, 0, bucket_count - count))
+            inputs += (context,)
+
+        def encode(fixed: tuple[Tensor, ...]) -> Tensor:
+            return self.path_transformer(StrategicPath(*fixed[:2]), fixed[2] if len(fixed) == 3 else None)
+
+        return self._score_graphs.run(encode, inputs)[:count]
+
+    def _score(self, state: Tensor, batch: MapStepBatch, embeddings: Tensor | None, *,
+               use_graphs: bool = False) -> tuple[Tensor, Tensor]:
+        prefixes = self._encode_paths(batch.prefixes, None, use_graphs=use_graphs)
         rows = batch.decision_rows
         features = [state.index_select(0, rows), prefixes.index_select(0, rows)]
-        if topologies:
-            candidates, origins, positions = [], [], []
-            for decision in batch.decisions:
-                encoded = topologies[decision.graph.topology]
-                candidates.extend(encoded.for_next_nodes(choice.node_ids).mean(dim=0) for choice in decision.choices)
-                zero = encoded.values.new_zeros(encoded.values.shape[-1])
-                origins.append(zero if decision.first_choice is None else encoded[decision.first_choice.token])
-                nodes = tuple(dict.fromkeys(node for node, _ in decision.position))
-                positions.append(encoded.for_next_nodes(nodes).mean(dim=0) if nodes else zero)
-            features.extend((torch.stack(candidates), torch.stack(origins)[rows], torch.stack(positions)[rows]))
+        if embeddings is not None:
+            indices = batch.topology
+            if indices is None:
+                raise ValueError("地图 GNN 缺少批量拓扑索引")
+            selected = embeddings.index_select(0, indices.members)
+            sum_dtype = torch.float32 if selected.dtype in (torch.bfloat16, torch.float16) else selected.dtype
+            pooled = selected.new_zeros((len(indices.counts), selected.shape[-1]), dtype=sum_dtype)
+            pooled.index_add_(0, indices.segments, selected.to(sum_dtype))
+            pooled = (pooled / indices.counts.clamp_min(1)[:, None]).to(embeddings.dtype)
+            candidates, origins, positions = pooled.split((len(rows), len(state), len(state)))
+            features.extend((candidates, origins.index_select(0, rows), positions.index_select(0, rows)))
         query = self.path_context(torch.cat(features, dim=-1))
 
         # Normalize each candidate's path context independently of its number of local paths.
@@ -226,7 +299,8 @@ class MapPolicyModel(nn.Module):
         for start in range(0, len(ids), self.config.path_batch_size):
             chunk = slice(start, start + self.config.path_batch_size)
             owners = batch.path_rows[chunk]
-            paths = self.path_transformer(StrategicPath(ids[chunk], mask[chunk]), query.index_select(0, owners))
+            paths = self._encode_paths(StrategicPath(ids[chunk], mask[chunk]), query.index_select(0, owners),
+                                       use_graphs=use_graphs)
             local.index_add_(0, owners, paths.float())
         local = local / batch.path_counts.clamp_min(1)[:, None]
         candidate = torch.cat((query, local.to(query.dtype)), dim=-1)
@@ -240,11 +314,38 @@ class MapPolicyModel(nn.Module):
 
     def score(self, batch: MapPolicyBatch, *, parameter_version: int | None = None) -> tuple[Tensor, Tensor]:
         _, state = self.state_encoder(batch.state)
-        topologies = self._encode_topologies([d.graph.topology for d in batch.steps.decisions], parameter_version)
-        return self._score(state.index_select(0, batch.state_rows), batch.steps, topologies)
+        topology = batch.steps.topology
+        if self.gnn is not None and topology is None:
+            raise ValueError("地图 GNN 缺少批量拓扑索引")
+        graphs = topology.graphs if topology is not None else ()
+        topologies = self._encode_topologies(graphs, parameter_version)
+        embeddings = torch.cat([topologies[graph].values for graph in graphs]) if topologies else None
+        return self._score(state.index_select(0, batch.state_rows), batch.steps, embeddings)
 
     def forward(self, batch: MapPolicyBatch) -> tuple[Tensor, Tensor]:
         return self.score(batch)
+
+    def enable_cuda_graphs(self) -> None:
+        device = next(self.parameters()).device
+        if self.training or device.type != "cuda":
+            raise ValueError("Map CUDA Graph 需要 CUDA 上的评估模型")
+        self._score_graphs = MapScoreGraphs(device)
+
+    def _planning_graph(self, frame: MapPolicyObservation, topology: MapTopology) -> PlanningGraph:
+        boss = frame.map.boss_node_id
+        if boss is None:
+            raise ValueError("地图规划需要格式 32 的地图决策帧")
+        flying = bool(frame.map.free_travel_uses)
+        key = (topology, boss, flying)
+        rules = self._planning_rules.get(key)
+        if rules is None:
+            rules = PlanningRules(topology, boss, flying)
+            self._planning_rules[key] = rules
+            if len(self._planning_rules) > self.config.topology_cache_size:
+                self._planning_rules.popitem(last=False)
+        else:
+            self._planning_rules.move_to_end(key)
+        return PlanningGraph(frame, topology, self.config.path_max_length, rules=rules)
 
     @torch.no_grad()
     def plan(self, observations: Sequence[Obs | MapPolicyObservation], *, topologies: Sequence[MapTopology] | None = None,
@@ -254,20 +355,34 @@ class MapPolicyModel(nn.Module):
         cfg = self.config
         frames = [MapPolicyObservation.from_frame(obs) if isinstance(obs, Obs) else obs for obs in observations]
         graphs = tuple(topologies) if topologies is not None else tuple(MapTopology.from_map(obs.map) for obs in frames)
-        states = [PlanningGraph(obs, graph, cfg.path_max_length).initial for obs, graph in zip(frames, graphs, strict=True)]
+        states = [self._planning_graph(obs, graph).initial for obs, graph in zip(frames, graphs, strict=True)]
         _, state = self.state_encoder(collate_map_observations(frames, device=device))
         encoded = self._encode_topologies(graphs, parameter_version)
+        graph_order = tuple(encoded)
+        embeddings = torch.cat([encoded[graph].values for graph in graph_order]) if encoded else None
+        device_prefixes = (torch.full((len(states), cfg.path_max_length), -1, dtype=torch.long, device=device)
+                           if device.type == "cuda" else None)
+        picked_types = None
         histories: list[list[MapSelection]] = [[] for _ in states]
         outputs: dict[int, MapPlan] = {}
         active = list(range(len(states)))
         while active:
             decisions = [states[row] for row in active]
-            batch = _collate_map_steps(decisions, cfg.lookahead_depth, device)
-            indices = torch.tensor(active, device=device)
-            logits, values = self._score(state.index_select(0, indices), batch, encoded)
-            log_probs = logits.log_softmax(dim=-1).cpu()
+            batch = _collate_map_steps(decisions, cfg.lookahead_depth, device, active, use_gnn=self.gnn is not None,
+                                       graphs=graph_order, prefix_update=picked_types)
+            if device_prefixes is not None:
+                length = len(decisions[0].prefix)
+                if batch.prefix_update is not None:
+                    device_prefixes[batch.state_rows, length - 1] = batch.prefix_update
+                prefix = device_prefixes[:, :length].index_select(0, batch.state_rows)
+                batch = replace(batch, prefixes=StrategicPath(prefix, prefix >= 0))
+            logits, values = self._score(state.index_select(0, batch.state_rows), batch, embeddings,
+                                         use_graphs=not self.training)
+            output = torch.cat((logits.log_softmax(dim=-1), values.float()[:, None]), dim=1).cpu()
+            log_probs, values = output[:, :-1], output[:, -1].tolist()
             continuing = []
-            for row, decision, logp, value in zip(active, decisions, log_probs, values.float().tolist()):
+            picked_types = [] if device_prefixes is not None else None
+            for row, decision, logp, value in zip(active, decisions, log_probs, values):
                 if decision.ready_to_execute:
                     history = tuple(histories[row])
                     path = PlannedPath(decision.first_choice.node_ids[0], decision.prefix)
@@ -279,5 +394,7 @@ class MapPolicyModel(nn.Module):
                 histories[row].append(MapSelection(decision, action, logp[action].item(), value))
                 states[row] = decision.graph.advance(decision, action)
                 continuing.append(row)
+                if picked_types is not None:
+                    picked_types.append(decision.choices[action].node_type)
             active = continuing
         return tuple(outputs[row] for row in range(len(states)))

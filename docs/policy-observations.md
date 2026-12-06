@@ -25,6 +25,8 @@ v0.114.0 三策略按当前决策路由。Combat 处理出牌、回合结束和�
 
 ## Combat Observation
 
+格式 32 的训练入口以整批 `tok_ints`、`tok_feats` 和 `cand_ints` 构建 `CombatBatch`。数组投影保留本帧候选顺序、所属关系和战略路径距离。同一批次的整数列和数值列各合并传输一次。`CombatObservation.from_frame` 提供逐帧公开视图和对照实现。 [数组组批](../game-v0.114.0/python/sts2rl/combat_arrays.py)
+
 | 字段和基数 | 内容 ID、Context 与动态字段 | 来源 |
 | --- | --- | --- |
 | `combat_state` × 1 | 角色 ID，Context 为战斗主界面或战斗选牌。数值 `[turn, energy, max_energy]`，`k=3`。本 Token 作状态读出。 | `Global` 的角色与战斗字段 |

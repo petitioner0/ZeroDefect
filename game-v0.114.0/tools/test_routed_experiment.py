@@ -8,15 +8,19 @@ import sys
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
+from sts2env import ActionKind, DecisionKind, EntityVocabulary, Obs, TokenKind, Zone
+from sts2env.protocol import FORMAT_VERSION, HEADER_INTS, PUBLIC_CAND_FEATS, TOK_FEATS, TOK_PRIV
 from sts2rl.decision_router import ModelRole
 from sts2rl.plateau import PlateauConfig, PlateauSchedule, ScheduleConfig
 from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
 from sts2rl.routed_experiment import CheckpointConfig, ExperimentConfig, ExperimentProgress, read_experiment
 from sts2rl.routed_rollout import PolicyVersions
 from sts2rl.routed_trainer import PPOStats
-from train_routed import evaluate
+from train_routed import card_reward_metrics, evaluate
 
 
 class Rates:
@@ -31,11 +35,35 @@ class Rates:
 
 
 class ExperimentTest(unittest.TestCase):
-    def test_default_training_batch(self) -> None:
+    def test_default_training_config(self) -> None:
         example = Path(__file__).resolve().parents[1] / "python" / "routed-experiment.toml"
         for config in (ExperimentConfig(), ExperimentConfig.from_toml(example)):
             self.assertEqual(config.rollout.groups_per_iteration, 4)
             self.assertEqual(config.rollout.group_size, 16)
+            self.assertEqual(config.runtime.device, "cuda:0")
+            self.assertFalse(config.runtime.bf16)
+
+    def test_card_reward_rates_use_unlabeled_card_entities(self) -> None:
+        vocab = EntityVocabulary(("<pad>", "<unk>", "CARD.CLAW", "CARD.COLD_SNAP", "ALT:SKIP", "ALT:REROLL"), {})
+        tokens = np.array(((TokenKind.GLOBAL, 0, Zone.NONE, -1, 0), (TokenKind.CARD, 2, Zone.OFFER, -1, 0),
+                           (TokenKind.CARD, 2, Zone.OFFER, -1, 0), (TokenKind.CARD, 3, Zone.OFFER, -1, 0)), np.int32)
+        actions = np.array(((ActionKind.PICK_CARD_REWARD, 1, -1, 0, 0), (ActionKind.PICK_CARD_REWARD, 2, -1, 0, 0),
+                            (ActionKind.PICK_CARD_REWARD, 3, -1, 0, 0), (ActionKind.CARD_REWARD_ALT, -1, -1, 4, 0),
+                            (ActionKind.CARD_REWARD_ALT, -1, -1, 5, 0)), np.int32)
+        header = np.zeros(HEADER_INTS, np.int32)
+        header[:4] = FORMAT_VERSION, DecisionKind.CARD_REWARD, len(tokens), len(actions)
+        obs = Obs(header, tokens, np.zeros((len(tokens), TOK_FEATS), np.float32),
+                  np.zeros((len(tokens), TOK_PRIV), np.float32), actions,
+                  np.zeros((len(actions), PUBLIC_CAND_FEATS), np.float32))
+        steps = tuple(SimpleNamespace(observation=obs, action_index=i) for i in (1, 3, 4))
+        group = SimpleNamespace(batch=SimpleNamespace(episodes=(SimpleNamespace(steps=steps),)))
+
+        self.assertEqual(card_reward_metrics((group,), vocab), {
+            "decisions": 3, "picked": 1, "pick_rate": 1 / 3, "alternatives": {"ALT:SKIP": 1, "ALT:REROLL": 1},
+            "cards": {"CARD.CLAW": {"offered": 3, "picked": 1, "pick_rate": 1 / 3},
+                      "CARD.COLD_SNAP": {"offered": 3, "picked": 0, "pick_rate": 0.}},
+        })
+        self.assertIsNone(card_reward_metrics((), vocab)["pick_rate"])
 
     def test_role_plateaus_and_alpha_pause_survive_restore(self) -> None:
         combat, resource, map_role = ModelRole

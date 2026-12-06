@@ -2,6 +2,8 @@
 
 从仓库根目录运行。游戏版本固定为 v0.114.0，先按 [构建说明](../AGENTS.md) 准备本地游戏资源、Release 引擎和 PyTorch。
 
+新训练默认使用 `cuda:0`。在 CPU 上启动时可传 `--device cpu`。从旧检查点恢复时沿用保存的设备配置，可传 `--device cuda:0` 将原先的 CPU 训练切到 GPU。
+
 ```powershell
 # 只跑一轮一组、每组两局，验证本地入口
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --config game-v0.114.0/python/routed-experiment.toml --groups-per-iteration 1 --group-size 2 --envs 2 --iterations 1 --checkpoint-dir out/routed-smoke --log out/routed-smoke/metrics.jsonl
@@ -9,6 +11,8 @@
 # 恢复，并额外跑一轮
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --resume out/routed-smoke/latest.pt --iterations 1 --log out/routed-smoke/metrics.jsonl
 ```
+
+用 `--target-training-steps 1000000` 替换 `--iterations`，可按累计真实训练交互步数停止。达到目标的当轮仍会采完全部组，完成 PPO 更新并保存检查点。恢复时沿用已累计的训练步数，评估交互单独计数。
 
 ### 建议初始配置
 
@@ -28,7 +32,11 @@
 | `[runtime]`、`[evaluation]` | 设备、BF16、线程、随机种子，以及独立评估的难度、间隔、局数和固定 Seed。 |
 | `[checkpoint]` | 保存根目录、各类检查点路径、归档周期与能力门槛。 |
 
-`[runtime] bf16 = true` 可用于 CPU 或支持原生 BF16 的 CUDA 设备。网络运算使用 autocast，行为对数概率、PPO 比率、KL、熵和价值损失在 FP32 中计算，权重和 Adam 状态保持 FP32。CUDA 下可按相同 Seed tape 测一组 `envs` 和凑批窗口，再根据每模型批大小、吞吐和峰值显存选配置。
+三模型默认使用 FP32。恢复以 BF16 保存的检查点时，传 `--no-bf16` 可切回 FP32。显式启用 BF16 时，三模型的采样、评估、PPO 和 Combat SIL 前向使用 autocast，行为对数概率、PPO 比率、KL、熵、价值损失、权重和 Adam 状态使用 FP32。启用 BF16 的 CUDA 设备需要支持原生 BF16。
+
+`--map-rollout-device cpu` 将 Map 的冻结采样策略放在 CPU。Combat、Resource 和三个模型的 PPO 更新继续使用 `[runtime] device`。也可在 TOML 中设置 `map_rollout_device`。
+
+`--map-cuda-graphs` 为 CUDA 上的 Map 采样按路径批大小和长度分桶，启用 Path Transformer 的固定形状回放。GPU 保存各环境的路径前缀张量，可达集合和逐环境随机抽样仍在主机端推进。可用 `--no-map-cuda-graphs` 覆盖检查点中的设置。
 
 ### 学习率与断点
 
@@ -82,6 +90,8 @@ milestone_dir = "milestones"
 ### 日志
 
 JSONL 记录训练和评估交互量、每模型参数量、学习率、损失、KL、熵、裁剪比例、梯度范数和有效样本数。Explained Variance 比较采样时的旧 Value 与当前 GAE Return，Return 方差为零时记为空。评估记录难度、完成局数、胜率、通过第一幕与到达第三幕的比例，以及真实终局楼层分布。未凑齐真实终局时，各比例记为空。GPU Hours 是 CUDA 轮次的运行时长，GPU 利用率字段是设备级采样，缺少 CUDA 或遥测依赖时为空。环境进程与 Python 的 CPU 时间、IPC 等待、Python 发包和解码、组批、前向与抽样耗时分别记录。
+
+每轮的 `card_rewards` 记录本轮训练采样中的卡牌奖励决策数、抓牌次数和整体抓牌率，`alternatives` 分别记录跳过、重抽等选项。`cards` 按词表牌名记录每张牌的 `offered`、`picked` 和 `pick_rate`。同一张牌在同一决策中重复出现时只计一次。汇总多轮时先分别加总选中次数与出现次数，再相除。
 
 ### 短时性能测试
 

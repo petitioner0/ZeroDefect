@@ -13,16 +13,11 @@ from torch.distributions import Categorical
 
 from sts2env import ActionKind, DecisionKind, Obs
 
+from .combat_arrays import COMBAT_FIELDS, pack_combat_frames
 from .policy_observation import CombatObservation, ResourceObservation
 from .policy_tokens import EntityEncoderConfig, StateTokens, StrategicPath, TokenEncoder, pack_states
 
 
-COMBAT_FIELDS = dict(
-    state=3, run=3, act=0, boss=0, creature=7, phase=1, power=2, impaled=2,
-    attack_intent=2, status_intent=1, intent=0, stars=1, orb_capacity=1, arrows=2, orb=3,
-    card=11, growth=1, known_draw=1, enchantment=2, affliction=1, customization=2, rider=0,
-    relic=4, counter=1, relic_hp=2, potion=0, selection=4, hint=0, path=0,
-)
 RESOURCE_FIELDS = dict(
     state=6, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
     relic=3, counter=1, relic_hp=2, potion=0, selection=4, hint=0, path=0,
@@ -130,6 +125,8 @@ def collate_entity_observations(
     frame = observations[0]
     paths = ((),) * len(observations) if paths is None else paths
     if frame.decision == DecisionKind.COMBAT or (frame.decision == DecisionKind.CARD_SELECT and frame.in_combat):
+        if all(obs.format_version == 32 for obs in observations):
+            return CombatBatch(*pack_combat_frames(observations, paths, device))
         return collate_combat_observations(
             [CombatObservation.from_frame(obs, path) for obs, path in zip(observations, paths, strict=True)], device=device)
     return collate_resource_observations(

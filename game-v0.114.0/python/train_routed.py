@@ -4,7 +4,9 @@ import hashlib
 import json
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, replace
+from itertools import count
 from pathlib import Path
 from random import Random
 from time import perf_counter, process_time
@@ -13,10 +15,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sts2env import VecEnv
+from sts2env import ActionKind, DecisionKind, EntityVocabulary, VecEnv
 from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, ResourceModel
-from sts2rl.group_rollout import GroupRolloutCollector
+from sts2rl.group_rollout import GroupRollout, GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyModel
 from sts2rl.plateau import PlateauSchedule
 from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
@@ -30,6 +32,37 @@ def seeds(rng: Random, count: int) -> list[str]:
     while len(drawn) < count:
         drawn[rng.getrandbits(48)] = None
     return [f"{seed:012X}" for seed in drawn]
+
+
+def card_reward_metrics(groups: Sequence[GroupRollout], vocab: EntityVocabulary) -> dict:
+    offered = Counter()
+    picked = Counter()
+    alternatives = Counter()
+    for group in groups:
+        for episode in group.batch.episodes:
+            for step in episode.steps:
+                obs = step.observation
+                if obs.decision != DecisionKind.CARD_REWARD:
+                    continue
+                actions = obs.actions
+                # Reward rows reference the offered card entity. Their own content ID can be PAD.
+                cards = {}
+                for action in actions:
+                    if action.kind == ActionKind.PICK_CARD_REWARD:
+                        content_id = obs.entity(action.source).content_id if action.source is not None else action.content_id
+                        cards[action.action_index] = vocab.key_for(content_id or vocab.UNKNOWN)
+                offered.update(set(cards.values()))
+                choice = actions[step.action_index]
+                if choice.kind == ActionKind.PICK_CARD_REWARD:
+                    picked[cards[step.action_index]] += 1
+                else:
+                    alternatives[vocab.key_for(choice.content_id)] += 1
+    total_picked = picked.total()
+    decisions = total_picked + alternatives.total()
+    return {"decisions": decisions, "picked": total_picked, "pick_rate": total_picked / decisions if decisions else None,
+            "alternatives": dict(sorted(alternatives.items())),
+            "cards": {key: {"offered": count, "picked": picked[key], "pick_rate": picked[key] / count}
+                      for key, count in sorted(offered.items())}}
 
 
 def evaluate(config: ExperimentConfig, collector: RoutedRolloutCollector, trainer: RoutedPPOTrainer) -> dict:
@@ -64,7 +97,10 @@ def gpu_summary(device: torch.device) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iterations", type=int, required=True, help="Number of additional training rounds")
+    stop = parser.add_mutually_exclusive_group(required=True)
+    stop.add_argument("--iterations", type=int, help="Number of additional training rounds")
+    stop.add_argument("--target-training-steps", type=int,
+                      help="Stop after a complete round reaches this cumulative training environment step count")
     parser.add_argument("--config", type=Path, help="Unified experiment TOML")
     parser.add_argument("--resume", type=Path, help="Resume from a routed experiment checkpoint")
     parser.add_argument("--output", type=Path, help="Override the latest checkpoint file")
@@ -79,13 +115,20 @@ def main() -> None:
     parser.add_argument("--character")
     parser.add_argument("--ascension", type=int)
     parser.add_argument("--device")
+    parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None,
+                        help="Use BF16 autocast for all routed rollout and training forwards")
+    parser.add_argument("--map-rollout-device", help="Override only the frozen Map policy's rollout device")
+    parser.add_argument("--map-cuda-graphs", action=argparse.BooleanOptionalAction, default=None,
+                        help="Capture fixed-shape Map path encoders during CUDA rollout")
     parser.add_argument("--threads", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--reward-alpha", type=float)
     parser.add_argument("--binary-win-rate-threshold", type=float)
     args = parser.parse_args()
-    if args.iterations < 1:
+    if args.iterations is not None and args.iterations < 1:
         parser.error("--iterations 必须为正数")
+    if args.target_training_steps is not None and args.target_training_steps < 1:
+        parser.error("--target-training-steps 必须为正数")
     if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.ascension,
                                                    args.group_size, args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
         parser.error("恢复时从检查点读取游戏、模型、种子、组大小和目标配置")
@@ -106,7 +149,8 @@ def main() -> None:
                                                    if getattr(args, name) is not None}),
                      rollout=replace(config.rollout, **{name: getattr(args, name) for name in ("envs", "group_size", "groups_per_iteration")
                                                          if getattr(args, name) is not None}),
-                     runtime=replace(config.runtime, **{name: getattr(args, name) for name in ("seed", "device", "threads")
+                     runtime=replace(config.runtime, **{name: getattr(args, name) for name in
+                                     ("seed", "device", "threads", "bf16", "map_rollout_device", "map_cuda_graphs")
                                                          if getattr(args, name) is not None}),
                      reward=replace(config.reward, **{name: val for name, val in (("alpha", args.reward_alpha),
                                                      ("binary_win_rate_threshold", args.binary_win_rate_threshold)) if val is not None}),
@@ -114,10 +158,20 @@ def main() -> None:
     device = torch.device(config.runtime.device)
     if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
         parser.error("训练需要可用的 CPU 或 CUDA PyTorch")
-    if config.runtime.bf16 and device.type == "cuda":
-        with torch.cuda.device(device):
-            if not torch.cuda.is_bf16_supported(including_emulation=False):
-                parser.error("所选 CUDA 设备不支持原生 BF16，请关闭 BF16")
+    map_rollout_device = (torch.device(config.runtime.map_rollout_device)
+                          if config.runtime.map_rollout_device is not None else device)
+    if map_rollout_device.type not in ("cpu", "cuda") or (
+        map_rollout_device.type == "cuda" and not torch.cuda.is_available()
+    ):
+        parser.error("Map 采样需要可用的 CPU 或 CUDA PyTorch")
+    if config.runtime.map_cuda_graphs and map_rollout_device.type != "cuda":
+        parser.error("--map-cuda-graphs 需要 Map 在 CUDA 上采样")
+    if config.runtime.bf16:
+        for target in dict.fromkeys((device, map_rollout_device)):
+            if target.type == "cuda":
+                with torch.cuda.device(target):
+                    if not torch.cuda.is_bf16_supported(including_emulation=False):
+                        parser.error(f"{target} 不支持原生 BF16，请传入 --no-bf16")
 
     rng = Random(config.runtime.seed)
     torch.set_num_threads(config.runtime.threads)
@@ -136,7 +190,9 @@ def main() -> None:
         model_list = (CombatModel(config.models.combat).to(device), ResourceModel(config.models.resource).to(device),
                       MapPolicyModel(vocab, config.models.map).to(device))
         parameters = {role.value: sum(p.numel() for p in model.parameters()) for role, model in zip(ModelRole, model_list)}
-        trainer = RoutedPPOTrainer(*model_list, config=config.ppo, seed=rng.getrandbits(32), bf16=config.runtime.bf16)
+        trainer = RoutedPPOTrainer(*model_list, config=config.ppo, seed=rng.getrandbits(32),
+                                   map_rollout_device=map_rollout_device, map_cuda_graphs=config.runtime.map_cuda_graphs,
+                                   bf16=config.runtime.bf16)
         if state:
             progress = restore_experiment(state, trainer, schedule, rng, vocabulary_hash)
             del state
@@ -171,7 +227,10 @@ def main() -> None:
 
         if progress.evaluation_pending:
             run_evaluation()
-        for _ in range(args.iterations):
+        iterations = range(args.iterations) if args.iterations is not None else count()
+        for _ in iterations:
+            if args.target_training_steps is not None and trainer.environment_interactions >= args.target_training_steps:
+                break
             started, cpu_started = perf_counter(), process_time()
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
@@ -202,6 +261,7 @@ def main() -> None:
                                "environment_interactions": trainer.environment_interactions + progress.evaluation_interactions,
                                "training_win_rate": progress.observed_win_rate, "reward_alpha": progress.reward_alpha,
                                "training_floor_distribution": result.sil.current_final_floors, "evaluation": evaluation,
+                               "card_rewards": card_reward_metrics(result.groups, vocab),
                                "rollout_groups": groups_used, "next_rollout_groups": schedule.groups_per_iteration,
                                "optimizer_steps": {role.value: count for role, count in trainer._optimizer_steps.items()},
                                "elapsed_seconds": elapsed, "learner_cpu_cores": cpu_cores,
