@@ -54,7 +54,7 @@ class ModelsConfig:
             shared["strategic_path_conditioning"] = values.pop("strategic_path_conditioning")
         defaults = cls()
         combat = EntityModelConfig(**(asdict(defaults.combat) | shared | values.pop("combat", {})))
-        resource = EntityModelConfig(**(asdict(defaults.resource) | shared | values.pop("resource", {})))
+        resource = ResourceModel._config_from_dict(asdict(defaults.resource) | shared | values.pop("resource", {}))
         return cls(combat=combat, resource=resource, map=MapPolicyConfig(**values.pop("map", {})), **values)
 
 

@@ -48,7 +48,7 @@ Resource 的玩家状态直接取自持久资源字段。牌组记录逐实例�
 
 | 字段和基数 | 内容 ID、Context 与动态字段 | 来源 |
 | --- | --- | --- |
-| `resource_state` × 1 | 角色 ID，Context 由当前决策类型与房间类型组成。数值 `[hp, max_hp, gold, ascension, floor, potion_capacity]`，`k=6`。本 Token 作状态读出。另用内容 Token 表示幕及当前公开 Boss。 | `Global`、Boss 头字段 |
+| `resource_state` × 1 | 角色 ID，Context 由当前决策类型与房间类型组成。`g0`、`g1` 的数值为 `[hp, max_hp, gold, ascension, floor, potion_capacity]`，`k=6`。`g2` 在末尾追加 `[hp_ratio, missing_hp, deck_size, upgraded_card_count]`，`k=10`。`hp_ratio` 保留原值，其余新增字段用 `log1p`。本 Token 作状态读出。另用内容 Token 表示幕及当前公开 Boss。 | `Global`、Boss 头字段、永久牌组 |
 | `deck[]`、`card_attachments[]` | 牌 ID 和永久牌组 Context。每张牌有 `[upgrade]`，`k=1`。持久实例成长 `[growth]`、附魔 `[amount, disabled]`、持久定制 `[a,b]` 按实际存在添加，保留对应内容 ID 及 rider ID。界面上的牌沿用这些字段，换成奖励、卡包、商店或选牌 Context。 | `Zone.DECK` 和当前页面的公开卡牌行 |
 | `relics[]`、`potions[]` | 每个持有遗物有 `[used_up, wax, disabled]`，`k=3`，另纳入跨房间有效的公开计数和独立 HP。每瓶药水用内容 ID，容量由状态 Token 给出。 | 持有资源行 |
 | `Rewards`、`CardReward` | 金币奖励用奖励 ID 与 `[amount]`，`k=1`。遗物、药水和卡牌保留实际内容 ID。待打开的每组卡牌奖励用组 Token，公开展示的牌关联其组，正在选的一组使用选牌 Context。显示中的不可领取物品照常生成 Token，由合法候选决定能否领取。 | `RewardsDecision`、`CardRewardDecision`、公开奖励行 |

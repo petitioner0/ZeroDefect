@@ -5,6 +5,7 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from itertools import count
 from pathlib import Path
@@ -17,12 +18,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sts2env import ActionKind, DecisionKind, EntityVocabulary, VecEnv
 from sts2rl.decision_router import ModelRole
-from sts2rl.entity_models import CombatModel, ResourceModel
+from sts2rl.entity_models import CombatModel, ResourceModel, ResourceModelConfig
 from sts2rl.group_rollout import GroupRollout, GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyModel
 from sts2rl.plateau import PlateauSchedule
 from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
-from sts2rl.routed_experiment import ExperimentConfig, ExperimentProgress, read_experiment, restore_experiment
+from sts2rl.routed_experiment import ExperimentConfig, ExperimentProgress, read_experiment, restore_experiment, save_experiment
 from sts2rl.routed_rollout import RoutedRolloutCollector, policy_sampling_seeds
 from sts2rl.routed_trainer import RoutedPPOConfig, RoutedPPOTrainer
 
@@ -101,6 +102,8 @@ def main() -> None:
     stop.add_argument("--iterations", type=int, help="Number of additional training rounds")
     stop.add_argument("--target-training-steps", type=int,
                       help="Stop after a complete round reaches this cumulative training environment step count")
+    stop.add_argument("--initialize-only", action="store_true",
+                      help="Save the initial checkpoint on CPU without running rollouts or PPO")
     parser.add_argument("--config", type=Path, help="Unified experiment TOML")
     parser.add_argument("--resume", type=Path, help="Resume from a routed experiment checkpoint")
     parser.add_argument("--output", type=Path, help="Override the latest checkpoint file")
@@ -142,6 +145,8 @@ def main() -> None:
         parser.error("--evaluation-every-iterations 必须为非负整数")
     if args.reinitialize_resource and args.resume is None:
         parser.error("--reinitialize-resource 需要 --resume")
+    if args.initialize_only and args.checkpoint_dir is None and args.output is None:
+        parser.error("--initialize-only 需要显式指定新的 --checkpoint-dir 或 --output")
     if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.ascension,
                                                    args.group_size, args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
         parser.error("恢复时从检查点读取游戏、模型、种子、组大小和目标配置")
@@ -171,16 +176,20 @@ def main() -> None:
                                                      ("binary_win_rate_threshold", args.binary_win_rate_threshold),
                                                      ("min_act2_combat_wins", args.min_act2_combat_wins)) if val is not None}),
                      ppo=RoutedPPOConfig.from_toml(args.ppo_config) if args.ppo_config else config.ppo)
-    device = torch.device(config.runtime.device)
+    if args.reinitialize_resource:
+        resource_config = ResourceModelConfig(**(asdict(config.models.resource) | {"extended_observation": True}))
+        config = replace(config, models=replace(config.models, resource=resource_config))
+    device = torch.device("cpu" if args.initialize_only else config.runtime.device)
     if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
         parser.error("训练需要可用的 CPU 或 CUDA PyTorch")
     map_rollout_device = (torch.device(config.runtime.map_rollout_device)
-                          if config.runtime.map_rollout_device is not None else device)
+                          if config.runtime.map_rollout_device is not None and not args.initialize_only else device)
+    map_cuda_graphs = config.runtime.map_cuda_graphs and not args.initialize_only
     if map_rollout_device.type not in ("cpu", "cuda") or (
         map_rollout_device.type == "cuda" and not torch.cuda.is_available()
     ):
         parser.error("Map 采样需要可用的 CPU 或 CUDA PyTorch")
-    if config.runtime.map_cuda_graphs and map_rollout_device.type != "cuda":
+    if map_cuda_graphs and map_rollout_device.type != "cuda":
         parser.error("--map-cuda-graphs 需要 Map 在 CUDA 上采样")
     if config.runtime.bf16:
         for target in dict.fromkeys((device, map_rollout_device)):
@@ -199,8 +208,13 @@ def main() -> None:
     if args.log:
         args.log.parent.mkdir(parents=True, exist_ok=True)
 
-    with VecEnv(config.rollout.envs, compact=config.rollout.compact_observations) as env:
-        vocab = env.envs[0].entity_vocabulary()
+    with (nullcontext() if args.initialize_only else VecEnv(config.rollout.envs,
+                                                            compact=config.rollout.compact_observations)) as env:
+        if env is None:
+            vocab_path = Path(__file__).resolve().parents[1] / "engine" / "catalog" / "vocab.txt"
+            vocab = EntityVocabulary(tuple(vocab_path.read_text(encoding="utf-8").splitlines()), {})
+        else:
+            vocab = env.envs[0].entity_vocabulary()
         vocabulary_hash = hashlib.sha256("\n".join(vocab.keys).encode("utf-8")).hexdigest()
         if any(model.vocab_size != len(vocab) for model in (config.models.combat, config.models.resource)):
             raise ValueError("模型的 vocab_size 与引擎词表不一致")
@@ -208,14 +222,14 @@ def main() -> None:
                       MapPolicyModel(vocab, config.models.map).to(device))
         parameters = {role.value: sum(p.numel() for p in model.parameters()) for role, model in zip(ModelRole, model_list)}
         trainer = RoutedPPOTrainer(*model_list, config=config.ppo, seed=rng.getrandbits(32),
-                                   map_rollout_device=map_rollout_device, map_cuda_graphs=config.runtime.map_cuda_graphs,
+                                   map_rollout_device=map_rollout_device, map_cuda_graphs=map_cuda_graphs,
                                    bf16=config.runtime.bf16, frozen_roles=frozen_roles)
         if state:
             if args.resource_only:
                 state["frozen_roles"] = sorted(role.value for role in frozen_roles)
             if args.reinitialize_resource:
                 fresh = trainer.state_dict()
-                for key in ("models", "optimizers", "optimizer_steps", "rng", "versions"):
+                for key in ("models", "model_configs", "optimizers", "optimizer_steps", "rng", "versions"):
                     state[key]["resource"] = fresh[key]["resource"]
                 state["scheduler"]["states"]["resource"] = asdict(schedule.states[ModelRole.RESOURCE])
             progress = restore_experiment(state, trainer, schedule, rng, vocabulary_hash)
@@ -231,13 +245,21 @@ def main() -> None:
             except ValueError as error:
                 parser.error(str(error))
 
-        collector = GroupRolloutCollector(env, k=config.rollout.group_size, reward_config=config.reward,
-                                          options=rollout_options, game_mode=config.game.mode)
-        evaluator = RoutedRolloutCollector(env, rollout_options)
         try:
             checkpoints = RoutedCheckpointStore(config, trainer, schedule, progress, rng, vocabulary_hash, log=args.log)
         except ValueError as error:
             parser.error(str(error))
+        if args.initialize_only:
+            initial = checkpoints.latest if args.output else checkpoints.latest.with_name("initial.pt")
+            if initial.exists():
+                parser.error(f"初始检查点已存在：{initial}")
+            save_experiment(initial, config, trainer, schedule, progress, rng, vocabulary_hash)
+            print(initial)
+            return
+
+        collector = GroupRolloutCollector(env, k=config.rollout.group_size, reward_config=config.reward,
+                                          options=rollout_options, game_mode=config.game.mode)
+        evaluator = RoutedRolloutCollector(env, rollout_options)
         checkpoints.save_initial()
 
         def run_evaluation() -> tuple[dict, float, float]:

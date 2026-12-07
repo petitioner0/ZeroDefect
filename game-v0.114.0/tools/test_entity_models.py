@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from sts2env import ActionKind, DecisionKind, Obs, TokenKind, Zone
 from sts2env.protocol import CAND_FEATS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS, TOK_PRIV, MapPathData
-from sts2rl.entity_models import (CombatModel, ResourceModel, StrategicPath, collate_combat_observations,
+from sts2rl.entity_models import (CombatModel, ResourceModel, ResourceModelConfig, StrategicPath, collate_combat_observations,
                                   collate_entity_observations)
 from sts2rl.features import Ragged, collate_ragged
 from sts2rl.infer import decode_ragged, encode_ragged
@@ -246,6 +246,53 @@ class EntityModelTest(unittest.TestCase):
         with torch.inference_mode():
             logits, _ = self.resource.score(batch)
         self.assertFalse(torch.allclose(logits[0, 0], logits[0, 1]))
+
+    def test_resource_initial_skip_and_health_deck_features(self) -> None:
+        model = ResourceModel(ResourceModelConfig(**asdict(self.resource.config))).eval()
+        obs = resource_frame()
+        entities = np.array([[TokenKind.GLOBAL, 20, Zone.NONE, -1, 0],
+                             *[[TokenKind.CARD, 22, Zone.DECK, -1, 0]] * 2,
+                             *[[TokenKind.CARD, 23, Zone.OFFER, -1, 0]] * 3], dtype=np.int32)
+        numbers = np.zeros((len(entities), TOK_FEATS), dtype=np.float32)
+        numbers[1, 3] = 2
+        numbers[3, 3] = 1
+        actions = np.array([[ActionKind.PICK_CARD_REWARD, i, -1, 0, 0] for i in (3, 4, 5)] +
+                           [[ActionKind.CARD_REWARD_ALT, -1, -1, _IDS["ALT:SKIP"], 0]], dtype=np.int32)
+        header = obs.header.copy()
+        header[1:4] = [DecisionKind.CARD_REWARD, len(entities), len(actions)]
+        header[8:10] = [40, 80]
+        obs = replace(obs, header=header, tok_ints=entities, tok_feats=numbers, cand_ints=actions,
+                      cand_feats=np.zeros((len(actions), CAND_FEATS), dtype=np.float32))
+        batch = collate_entity_observations([obs])
+        inputs = []
+        with model.encoder.projections["state"].register_forward_pre_hook(lambda _, values: inputs.append(values[0])):
+            output = model(batch, action_index=torch.tensor([3]))
+        torch.testing.assert_close(inputs[0][0, 6:], torch.tensor([.5, np.log1p(40), np.log1p(2), np.log1p(1)]).float())
+        torch.testing.assert_close(output.action_distribution[0], torch.tensor([1 / 6, 1 / 6, 1 / 6, .5]))
+        (-output.action_log_prob.sum()).backward()
+        self.assertNotEqual(model.initial_logit_weights.grad[0].item(), 0)
+
+    def test_resource_initial_shop_balances_only_legal_purchase_groups(self) -> None:
+        model = ResourceModel(ResourceModelConfig(**asdict(self.resource.config))).eval()
+        obs = resource_frame()
+        entities = np.array([[TokenKind.GLOBAL, 20, Zone.NONE, -1, 0],
+                             *[[TokenKind.CARD, 22, Zone.OFFER, -1, 0]] * 4,
+                             *[[TokenKind.POTION, 24, Zone.OFFER, -1, 0]] * 2,
+                             [TokenKind.RELIC, 25, Zone.OFFER, -1, 0],
+                             [TokenKind.OPTION, _IDS["SHOP:CARD_REMOVAL"], Zone.OFFER, -1, 0]], dtype=np.int32)
+        actions = np.array([[ActionKind.BUY, i, -1, 0, 0] for i in (1, 2, 3, 5, 6, 7, 8)] +
+                           [[ActionKind.LEAVE, -1, -1, 0, 0]], dtype=np.int32)
+        header = obs.header.copy()
+        header[1:4] = [DecisionKind.SHOP, len(entities), len(actions)]
+        obs = replace(obs, header=header, tok_ints=entities, cand_ints=actions,
+                      tok_feats=np.zeros((len(entities), TOK_FEATS), dtype=np.float32),
+                      cand_feats=np.zeros((len(actions), CAND_FEATS), dtype=np.float32))
+        batch = collate_entity_observations([obs, with_candidates(obs, slice(3, None))])
+        output = model(batch, action_index=torch.tensor([0, 0]))
+        torch.testing.assert_close(output.action_distribution[0], torch.tensor([1/15]*3 + [.1]*2 + [.2]*3))
+        torch.testing.assert_close(output.action_distribution[1], torch.tensor([.125, .125, .25, .25, .25, 0, 0, 0]))
+        (-output.action_log_prob.sum()).backward()
+        self.assertNotEqual(model.initial_logit_weights.grad[1].item(), 0)
 
     def test_path_mask_and_parameter_independence(self) -> None:
         combat_storage = {p.data_ptr() for p in self.combat.parameters()}

@@ -94,6 +94,8 @@ _COMBAT_GROWTH = _PERSISTENT_GROWTH | {_IDS[f"CARD.{name}"] for name in ("CLAW",
 _TINKER_TYPES = {i for i, key in enumerate(_KEYS) if key.startswith("TINKER:TYPE.")}
 _CARD_REWARD = _IDS["REWARD:CardReward"]
 _GOLD_REWARD = _IDS["REWARD:GoldReward"]
+CARD_REWARD_SKIP_ID = _IDS["ALT:SKIP"]
+SHOP_CARD_REMOVAL_ID = _IDS["SHOP:CARD_REMOVAL"]
 _CRYSTAL_SPHERE = _IDS["EVENT.CRYSTAL_SPHERE"]
 _COMBAT_PILES = {Zone.HAND, Zone.DRAW, Zone.DISCARD, Zone.EXHAUST, Zone.PLAY}
 _REWARD_ZONES = {Zone.REWARD_GROUP1, Zone.REWARD_GROUP2, Zone.REWARD_GROUP3}
@@ -257,11 +259,16 @@ class ResourceObservation:
             raise ValueError("Resource 观测需要资源或战斗外选牌决策")
         frame = _Frame(obs)
         g = frame.global_row.values
-        state = frame.global_row.token("state", (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11]),
-                                       context=Context.PAGE + obs.decision * ROOM_TYPES + int(g[14]))
-        inventory = (*_campaign(frame, obs), *_inventory(frame))
+        inventory = _inventory(frame)
+        deck = [item for item in inventory if item.kind == "card"]
+        hp, max_hp = obs.hp, obs.max_hp
+        state = frame.global_row.token(
+            "state", (hp, max_hp, obs.gold, g[2], obs.floor, g[11], hp / max_hp if max_hp > 0 else 0.0,
+                      max(0, max_hp - hp), len(deck), sum(item.numbers[0] > 0 for item in deck)),
+            context=Context.PAGE + obs.decision * ROOM_TYPES + int(g[14]),
+        )
         page, actions = _resource_page(frame, obs.decision)
-        return cls(state, inventory, page, actions, _path(strategic_path))
+        return cls(state, (*_campaign(frame, obs), *inventory), page, actions, _path(strategic_path))
 
 
 def _resource_page(frame: _Frame, decision: DecisionKind) -> tuple[tuple[Entity, ...], tuple[Candidate, ...]]:

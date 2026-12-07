@@ -14,6 +14,8 @@
 
 用 `--target-training-steps 1000000` 替换 `--iterations`，可按累计真实训练交互步数停止。达到目标的当轮仍会采完全部组，完成 PPO 更新并保存检查点。恢复时沿用已累计的训练步数，评估交互单独计数。
 
+用 `--initialize-only --resume <源检查点> --checkpoint-dir <新目录> --resource-only --reinitialize-resource` 可在 CPU 上从头初始化 Resource，继承 Combat 和 Map，保存为新目录的 `initial.pt`。这一模式直接从仓库词表验证检查点，跳过游戏采样与 PPO。后续从该文件恢复时沿用保存的训练配置，轮次存档写入 `latest.pt`。
+
 ### 建议初始配置
 
 默认每轮采样 4 个不同的游戏 Seed，每个 Seed 采满 16 条完整轨迹。所有轨迹共用采样环境池，环境完成一局后继续领取下一局。每组单独计算终局排名，随后合并 64 条轨迹执行一轮 PPO 更新。`envs` 独立控制并行环境数，默认值为 4。
@@ -69,6 +71,16 @@ milestone_dir = "milestones"
 | `milestones/milestone-C*.pt` | 首次达成对应能力条件。 | 每级一份，长期保留 |
 
 备份按墙钟计时，`backup_interval_seconds` 默认 `1800`，初次从启动时开始计时。快照用累计真实训练交互计步，`snapshot_interval_steps` 默认 `1000000`。同一轮跨过多个阈值时，保存这一轮最终权重，并以最后跨过的阈值命名。旧的 `[runtime] checkpoint_every` 可继续读取，`latest.pt` 统一按每轮保存。若在评估中途中断，从该轮检查点恢复会先补评估。
+
+### 远端检查点回传
+
+远端训练使用 100 万累计训练交互的快照间隔。本机连接已验证的 SSH 地址，监看本次训练的 `snapshots/` 目录。新快照完整下载后替换 `out/checkpoints/remote-fallback.pt`，本地始终保留一份可恢复训练的临时存档。
+
+```powershell
+python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snapshots --identity "$env:USERPROFILE/.ssh/verda" --watch
+```
+
+更换服务器时，用新任务的 SSH 地址和绝对快照目录启动监看。SSH 使用自定义端口时传 `--port`。省略 `--watch` 则同步一次，适合训练结束时补取最新的百万步快照。
 
 ### 能力里程碑
 
