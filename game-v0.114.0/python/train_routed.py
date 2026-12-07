@@ -128,6 +128,9 @@ def main() -> None:
                         help="Require this many Act 2 combat wins for the original terminal reward (0 disables)")
     parser.add_argument("--evaluation-every-iterations", type=int,
                         help="Override periodic evaluation interval (0 disables)")
+    parser.add_argument("--resource-only", action="store_true", help="Freeze Combat and Map, including Combat SIL")
+    parser.add_argument("--reinitialize-resource", action="store_true",
+                        help="Start Resource with fresh weights and optimizer when resuming")
     args = parser.parse_args()
     if args.iterations is not None and args.iterations < 1:
         parser.error("--iterations 必须为正数")
@@ -137,6 +140,8 @@ def main() -> None:
         parser.error("--min-act2-combat-wins 必须为非负整数")
     if args.evaluation_every_iterations is not None and args.evaluation_every_iterations < 0:
         parser.error("--evaluation-every-iterations 必须为非负整数")
+    if args.reinitialize_resource and args.resume is None:
+        parser.error("--reinitialize-resource 需要 --resume")
     if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.ascension,
                                                    args.group_size, args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
         parser.error("恢复时从检查点读取游戏、模型、种子、组大小和目标配置")
@@ -190,6 +195,7 @@ def main() -> None:
     schedule = PlateauSchedule(config.schedule, config.rollout.groups_per_iteration)
     progress = ExperimentProgress()
     rollout_options = config.rollout.options(config.runtime.bf16)
+    frozen_roles = frozenset((ModelRole.COMBAT, ModelRole.MAP)) if args.resource_only else frozenset()
     if args.log:
         args.log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -203,8 +209,15 @@ def main() -> None:
         parameters = {role.value: sum(p.numel() for p in model.parameters()) for role, model in zip(ModelRole, model_list)}
         trainer = RoutedPPOTrainer(*model_list, config=config.ppo, seed=rng.getrandbits(32),
                                    map_rollout_device=map_rollout_device, map_cuda_graphs=config.runtime.map_cuda_graphs,
-                                   bf16=config.runtime.bf16)
+                                   bf16=config.runtime.bf16, frozen_roles=frozen_roles)
         if state:
+            if args.resource_only:
+                state["frozen_roles"] = sorted(role.value for role in frozen_roles)
+            if args.reinitialize_resource:
+                fresh = trainer.state_dict()
+                for key in ("models", "optimizers", "optimizer_steps", "rng", "versions"):
+                    state[key]["resource"] = fresh[key]["resource"]
+                state["scheduler"]["states"]["resource"] = asdict(schedule.states[ModelRole.RESOURCE])
             progress = restore_experiment(state, trainer, schedule, rng, vocabulary_hash)
             del state
         if args.groups_per_iteration is not None:
@@ -273,6 +286,7 @@ def main() -> None:
             act2_clear_rate = sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals)
 
             line = json.dumps({"iteration": trainer.training_step, "versions": asdict(result.versions),
+                               "frozen_roles": sorted(role.value for role in trainer.frozen_roles),
                                "training_interactions": trainer.environment_interactions,
                                "environment_interactions": trainer.environment_interactions + progress.evaluation_interactions,
                                "training_win_rate": progress.observed_win_rate, "reward_alpha": progress.reward_alpha,
