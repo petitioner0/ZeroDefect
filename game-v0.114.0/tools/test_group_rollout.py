@@ -21,6 +21,17 @@ VERSIONS = PolicyVersions(1, 2, 3)
 
 
 class TerminalRewardTest(unittest.TestCase):
+    def test_act2_win_gate_applies_after_group_ranking(self) -> None:
+        results = (
+            GameResult(15, False, 0), GameResult(22, False, 2),
+            GameResult(23, False, 3), GameResult(50, True, 3),
+        )
+        original = terminal_rewards(results, VERSIONS)
+        gated = terminal_rewards(results, VERSIONS, config=TerminalRewardConfig(min_act2_combat_wins=3))
+        self.assertEqual([r.rank_reward for r in gated], [r.rank_reward for r in original])
+        self.assertEqual([r.final_reward for r in gated],
+                         [-1., -1., original[2].final_reward, original[3].final_reward])
+
     def test_pairwise_ranking_ties_and_win_override(self) -> None:
         results = (GameResult(10, False), GameResult(4, False), GameResult(49, True),
                    GameResult(10, False), GameResult(51, True), GameResult(11, False))
@@ -89,7 +100,8 @@ class GroupRolloutTest(unittest.TestCase):
             self.assertEqual(tuple(step.action_index for step in replay.steps), actions[1])
 
         initial = episodes[0].steps[0].observation
-        group_results = tuple(GameResult(episode.final_observation.floor, episode.final_observation.victory)
+        group_results = tuple(GameResult(episode.final_observation.floor, episode.final_observation.victory,
+                                         episode.act2_combat_wins)
                               for episode in episodes)
         for episode, result in zip(episodes, group_results):
             self.assertEqual(episode.termination, "game_over")

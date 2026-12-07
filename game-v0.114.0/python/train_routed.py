@@ -124,11 +124,19 @@ def main() -> None:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--reward-alpha", type=float)
     parser.add_argument("--binary-win-rate-threshold", type=float)
+    parser.add_argument("--min-act2-combat-wins", type=int,
+                        help="Require this many Act 2 combat wins for the original terminal reward (0 disables)")
+    parser.add_argument("--evaluation-every-iterations", type=int,
+                        help="Override periodic evaluation interval (0 disables)")
     args = parser.parse_args()
     if args.iterations is not None and args.iterations < 1:
         parser.error("--iterations 必须为正数")
     if args.target_training_steps is not None and args.target_training_steps < 1:
         parser.error("--target-training-steps 必须为正数")
+    if args.min_act2_combat_wins is not None and args.min_act2_combat_wins < 0:
+        parser.error("--min-act2-combat-wins 必须为非负整数")
+    if args.evaluation_every_iterations is not None and args.evaluation_every_iterations < 0:
+        parser.error("--evaluation-every-iterations 必须为非负整数")
     if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.ascension,
                                                    args.group_size, args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
         parser.error("恢复时从检查点读取游戏、模型、种子、组大小和目标配置")
@@ -145,6 +153,8 @@ def main() -> None:
         parser.error(str(error))
     config = replace(config,
                      checkpoint=checkpoint_config,
+                     evaluation=replace(config.evaluation, every_iterations=args.evaluation_every_iterations)
+                     if args.evaluation_every_iterations is not None else config.evaluation,
                      game=replace(config.game, **{name: getattr(args, name) for name in ("character", "ascension")
                                                    if getattr(args, name) is not None}),
                      rollout=replace(config.rollout, **{name: getattr(args, name) for name in ("envs", "group_size", "groups_per_iteration")
@@ -153,7 +163,8 @@ def main() -> None:
                                      ("seed", "device", "threads", "bf16", "map_rollout_device", "map_cuda_graphs")
                                                          if getattr(args, name) is not None}),
                      reward=replace(config.reward, **{name: val for name, val in (("alpha", args.reward_alpha),
-                                                     ("binary_win_rate_threshold", args.binary_win_rate_threshold)) if val is not None}),
+                                                     ("binary_win_rate_threshold", args.binary_win_rate_threshold),
+                                                     ("min_act2_combat_wins", args.min_act2_combat_wins)) if val is not None}),
                      ppo=RoutedPPOConfig.from_toml(args.ppo_config) if args.ppo_config else config.ppo)
     device = torch.device(config.runtime.device)
     if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
@@ -255,11 +266,21 @@ def main() -> None:
                 elapsed += evaluation_elapsed
                 cpu_elapsed += evaluation_cpu_elapsed
             cpu_cores = cpu_elapsed / elapsed
+            episodes = [episode for group in result.groups for episode in group.batch.episodes]
+            finals = [episode.final_observation for episode in episodes]
+            act2_combat_wins = Counter(episode.act2_combat_wins for episode in episodes)
+            act1_clear_rate = sum(obs.act >= 1 or obs.victory for obs in finals) / len(finals)
+            act2_clear_rate = sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals)
 
             line = json.dumps({"iteration": trainer.training_step, "versions": asdict(result.versions),
                                "training_interactions": trainer.environment_interactions,
                                "environment_interactions": trainer.environment_interactions + progress.evaluation_interactions,
                                "training_win_rate": progress.observed_win_rate, "reward_alpha": progress.reward_alpha,
+                               "training_episodes": len(finals),
+                               "training_act1_clear_rate": act1_clear_rate, "training_act2_clear_rate": act2_clear_rate,
+                               "min_act2_combat_wins": config.reward.min_act2_combat_wins,
+                               "training_act2_combat_wins": dict(act2_combat_wins),
+                               "training_final_floors": [obs.floor for obs in finals],
                                "training_floor_distribution": result.sil.current_final_floors, "evaluation": evaluation,
                                "card_rewards": card_reward_metrics(result.groups, vocab),
                                "rollout_groups": groups_used, "next_rollout_groups": schedule.groups_per_iteration,

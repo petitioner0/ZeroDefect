@@ -23,9 +23,11 @@ from sts2rl.routed_trainer import PPOConfig, RoutedPPOConfig, RoutedPPOTrainer, 
 from sts2rl.terminal_reward import GameResult, terminal_rewards
 
 
-def timeline_observation(step: int, done: bool = False, *, in_combat: bool = False, combats_won: int = 0) -> Obs:
+def timeline_observation(step: int, done: bool = False, *, in_combat: bool = False, combats_won: int = 0,
+                         act: int = 0) -> Obs:
     header = np.zeros(HEADER_INTS, np.int32)
     header[4:6] = done
+    header[6] = act
     header[11:13] = in_combat, combats_won
     header[13] = step
     empty = np.empty((0, 0))
@@ -38,6 +40,21 @@ def gae_step(time: int, role: ModelRole, value: float, *, gamma: float = 1., gae
 
 
 class DecisionGAETest(unittest.TestCase):
+    def test_counts_act2_wins_by_the_act_where_the_battle_ended(self) -> None:
+        episode = _Episode(torch.Generator())
+        states = (
+            timeline_observation(0, in_combat=True, combats_won=8),
+            timeline_observation(1, act=1, in_combat=True, combats_won=9),
+            timeline_observation(2, act=1, in_combat=True, combats_won=9),
+            timeline_observation(3, act=1, in_combat=True, combats_won=10),
+            timeline_observation(4, act=2, in_combat=True, combats_won=11),
+            timeline_observation(5, act=2, combats_won=12),
+        )
+        for index, (before, after) in enumerate(zip(states, states[1:])):
+            episode.pending = replace(gae_step(index, ModelRole.COMBAT, 0.), observation=before)
+            episode.receive(after)
+        self.assertEqual(episode.finish("game_over").act2_combat_wins, 2)
+
     def test_records_battle_boundary_from_engine_state(self) -> None:
         combat = ModelRole.COMBAT
         collector_episode = _Episode(torch.Generator())

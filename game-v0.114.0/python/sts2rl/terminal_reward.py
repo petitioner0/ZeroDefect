@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 class GameResult:
     final_floor: int
     win: bool
+    act2_combat_wins: int = 0
 
     @property
     def rank_key(self) -> tuple[bool, int]:
@@ -37,12 +38,15 @@ class TerminalRewardConfig:
 
     alpha: float = 0.0
     binary_win_rate_threshold: float | None = None
+    min_act2_combat_wins: int = 0
 
     def __post_init__(self) -> None:
         if not 0 <= self.alpha <= 1:
             raise ValueError("alpha 必须在 [0, 1] 内")
         if self.binary_win_rate_threshold is not None and not 0 <= self.binary_win_rate_threshold <= 1:
             raise ValueError("胜率阈值必须在 [0, 1] 内")
+        if type(self.min_act2_combat_wins) is not int or self.min_act2_combat_wins < 0:
+            raise ValueError("第二幕最低战斗胜场数必须为非负整数")
 
     def effective_alpha(self, observed_win_rate: float | None = None) -> float:
         threshold = self.binary_win_rate_threshold
@@ -76,5 +80,7 @@ def terminal_rewards(results: Sequence[GameResult], policy_versions: PolicyVersi
         rank = ranks[result.rank_key]
         outcome = 1.0 if result.win else -1.0
         final = 1.0 if result.win else (1 - alpha) * rank + alpha * outcome
+        if result.act2_combat_wins < config.min_act2_combat_wins:
+            final = -1.0
         rewards.append(TerminalReward(result, group, rank, outcome, alpha, final, policy_versions))
     return tuple(rewards)

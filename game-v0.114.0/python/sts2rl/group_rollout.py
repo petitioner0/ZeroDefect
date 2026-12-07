@@ -59,7 +59,7 @@ class GroupRolloutCollector:
                 if episode.termination != "game_over" or final is None or not final.done or final.stuck:
                     detail = episode.error or episode.termination
                     raise RuntimeError(f"Group {group_id} 的轨迹 {episode.episode_id} 缺少真实终局：{detail}")
-                results.append(GameResult(final.floor, final.victory))
+                results.append(GameResult(final.floor, final.victory, episode.act2_combat_wins))
             if len(results) != self.k:
                 raise RuntimeError(f"Group {group_id} 缺少真实终局")
             rewards = terminal_rewards(results, policies.versions, config=self.reward_config, observed_win_rate=observed_win_rate)

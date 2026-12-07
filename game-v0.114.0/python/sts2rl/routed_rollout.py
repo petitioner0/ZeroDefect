@@ -132,6 +132,7 @@ class EpisodeTrajectory:
     error: str | None = None
     terminal_reward: TerminalReward | None = None
     bootstrap_value: float | None = None
+    act2_combat_wins: int = 0
 
     def for_model(self, model: ModelRole) -> tuple[RolloutStep, ...]:
         return tuple(step for step in self.steps if step.model == model)
@@ -208,6 +209,7 @@ class _Episode:
     observation: Obs | None = None
     pending: RolloutStep | None = None
     environment_steps: int = 0
+    act2_combat_wins: int = 0
 
     def record(self, step: RolloutStep) -> None:
         self.steps.append(step)
@@ -217,9 +219,12 @@ class _Episode:
         step = self.pending
         if step is not None:
             terminated = obs.done and not obs.stuck
+            combat_wins = obs.combats_won - step.observation.combats_won
+            if step.observation.act == 1:
+                self.act2_combat_wins += combat_wins
             # A win can lead straight into another fight before the next decision.
             battle_ended = step.observation.in_combat and (
-                terminated or not obs.in_combat or obs.combats_won != step.observation.combats_won
+                terminated or not obs.in_combat or combat_wins != 0
             )
             self.record(replace(step, terminated=terminated, battle_ended=battle_ended))
             self.environment_steps += 1
@@ -233,7 +238,7 @@ class _Episode:
     def finish(self, termination: str, error: str | None = None, *,
                bootstrap_value: float | None = None) -> EpisodeTrajectory:
         return EpisodeTrajectory(self.episode_id, tuple(self.steps), self.observation, termination, error,
-                                 bootstrap_value=bootstrap_value)
+                                 bootstrap_value=bootstrap_value, act2_combat_wins=self.act2_combat_wins)
 
 
 def collate_path_contexts(paths: Sequence[PathContext], width: int, device: torch.device) -> StrategicPath:
