@@ -90,6 +90,14 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 
 更换服务器时，用新任务的 SSH 地址和绝对快照目录启动监看。SSH 使用自定义端口时传 `--port`。省略 `--watch` 则同步一次，适合训练结束时补取最新的百万步快照。
 
+### 独立评估
+
+用 [evaluate_routed.py](../game-v0.114.0/python/evaluate_routed.py) 加载指定检查点并保存 JSON 报告。默认沿用检查点里的评估局数、种子、难度和设备，命令行可以覆盖。训练内评估也调用这个文件，新增和调整评估指标集中在此处。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/evaluate_routed.py --checkpoint out/routed-smoke/latest.pt --output out/routed-smoke/standalone-evaluation.json --episodes 128
+```
+
 ### 能力里程碑
 
 评估固定游戏与策略采样的 Seed，使用当前发布的策略和独立整局。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 可关闭评估。`best_min_win_rate_delta` 默认 `0.05`。

@@ -763,3 +763,15 @@ SIL 全程关闭，未产生回放更新。第 242 轮的 5M 快照已核对，�
 两档各完成 16 局采样，并在相同候选上完成打分。Combat `g1` 的结束版本为 650 和 694，Resource `g2` 为 353 和 397，Map `g1` 为 285 和 329。Adam 步和 PPO 样本计数沿用上表，本诊断新增均为零。
 
 远端报告为 `/workspace/ZeroDefect/out/routed-a0-joint-boss50-no-sil-1m/diagnostics/strategy-6m-vs-7m/results.json`，本地副本为 `out/diagnostics/joint-no-sil-evaluations/strategy-6m-vs-7m.json`。
+
+## 2026-12-09 无 SIL 联合分支回滚到 6M
+
+将远端 `/workspace/ZeroDefect/out/routed-a0-joint-boss50-no-sil-1m/latest.pt` 恢复为第 285 轮的 `snapshots/snapshot-000006000000.pt`，累计 6,003,285 个训练交互。两文件及本机 `out/checkpoints/remote-fallback.pt` 的 SHA-256 一致。回滚只恢复存档，未产生新优化器步或训练样本。
+
+| 模型 | 恢复版本 | 累计 Adam 步 | 截至恢复点本次续训 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 650 | 66,576 | 701,690 |
+| Resource `g2` | 353 | 5,390 | 205,127 |
+| Map `g1` | 285 | 4,627 | 686,974 |
+
+已删除第 300、327 轮备份及第 329 轮 7M 快照。活跃训练日志截到第 285 轮。之后的训练日志与 7M 评估归档于实验目录下的 `diagnostics/rollback-to-6m-2026-12-09/`。回滚时训练已停止。

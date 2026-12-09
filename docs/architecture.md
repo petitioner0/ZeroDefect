@@ -33,7 +33,7 @@ Python reset 和 step 返回项目自有的 `Obs`。终止与卡住状态用 `ob
 
 ## 训练与评测入口
 
-`python/train_routed.py` 用 `VecEnv` 收集整局轨迹，分别更新 Combat、Resource 和 Map 策略，并可在同一实验中安排独立评估。实验配置、检查点和恢复命令见 [三模型训练实验](routed-experiments.md)。
+`python/train_routed.py` 用 `VecEnv` 收集整局轨迹，分别更新 Combat、Resource 和 Map 策略。训练内检查点评估和单独运行的整局评估共用 `python/evaluate_routed.py` 的指标定义。实验配置、检查点和恢复命令见 [三模型训练实验](routed-experiments.md)。
 
 `python/train_defect.py` 与 `python/evaluate_defect.py` 提供单策略训练与评测。`curriculum.py` 生成整局与战斗练习配置，`actor.py` 将轨迹写入有界队列，`train.py` 聚批并执行 PPO。`features.py` 把 `Obs` 转成 `PolicyValueNet` 使用的 `Ragged` 批次。旧单策略检查点可用 `engine/catalog/` 下的历史内容目录按特征名对齐。
 
