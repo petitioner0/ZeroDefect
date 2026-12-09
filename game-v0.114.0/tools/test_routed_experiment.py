@@ -1,5 +1,5 @@
 """Check routed experiment scheduling, configuration, and checkpoint policies."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
@@ -20,7 +20,8 @@ from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
 from sts2rl.routed_experiment import CheckpointConfig, ExperimentConfig, ExperimentProgress, read_experiment
 from sts2rl.routed_rollout import PolicyVersions
 from sts2rl.routed_trainer import PPOStats
-from train_routed import card_reward_metrics, evaluate
+from sts2rl.terminal_reward import TerminalRewardConfig
+from train_routed import advance_reward_gate, card_reward_metrics, evaluate
 
 
 class Rates:
@@ -35,6 +36,41 @@ class Rates:
 
 
 class ExperimentTest(unittest.TestCase):
+    def test_reward_gate_advances_one_stage_with_complete_evaluations(self) -> None:
+        reward = TerminalRewardConfig()
+        report = {"complete": 128, "requested": 128, "act1_clear_rate": .25, "act2_three_win_rate": .25}
+        self.assertEqual(advance_reward_gate(reward, report, .25), reward)
+        report["act1_clear_rate"] = 33 / 128
+        self.assertEqual(advance_reward_gate(reward, report | {"complete": 127}, .25), reward)
+        act1 = advance_reward_gate(reward, report, .25)
+        self.assertTrue(act1.require_act1_clear)
+        self.assertEqual(act1.min_act2_combat_wins, 0)
+        act2 = advance_reward_gate(act1, report, .25)
+        self.assertFalse(act2.require_act1_clear)
+        self.assertEqual(act2.min_act2_combat_wins, 3)
+        self.assertEqual(advance_reward_gate(act2, report | {"act2_three_win_rate": 0}, .25), act2)
+
+    def test_act2_boss_gate_uses_complete_evaluation_and_inclusive_threshold(self) -> None:
+        reward = TerminalRewardConfig(min_act2_combat_wins=3)
+        below = {"complete": 128, "requested": 128, "act2_clear_rate": 12 / 128}
+        above = below | {"act2_clear_rate": 13 / 128}
+        self.assertEqual(advance_reward_gate(reward, below, None, act2_clear_threshold=.10), reward)
+        self.assertEqual(advance_reward_gate(reward, above | {"complete": 127}, None, act2_clear_threshold=.10), reward)
+        boss = TerminalRewardConfig(require_act2_clear=True)
+        self.assertEqual(advance_reward_gate(reward, above, None, act2_clear_threshold=.10), boss)
+        self.assertEqual(advance_reward_gate(reward, above | {"act2_clear_rate": .10}, None,
+                                             act2_clear_threshold=.10), boss)
+        self.assertEqual(advance_reward_gate(boss, below, None, act2_clear_threshold=.10), boss)
+
+    def test_act2_boss_hp_gate_advances_at_twenty_act3_reaches(self) -> None:
+        hp_gate = TerminalRewardConfig(max_act2_boss_remaining_hp_ratio=.25)
+        report = {"complete": 128, "requested": 128, "act2_clear_rate": 19 / 128}
+        threshold = 20 / 128
+        self.assertEqual(advance_reward_gate(hp_gate, report, None, act2_clear_threshold=threshold), hp_gate)
+        report["act2_clear_rate"] = threshold
+        self.assertEqual(advance_reward_gate(hp_gate, report, None, act2_clear_threshold=threshold),
+                         TerminalRewardConfig(require_act2_clear=True))
+
     def test_default_training_config(self) -> None:
         example = Path(__file__).resolve().parents[1] / "python" / "routed-experiment.toml"
         for config in (ExperimentConfig(), ExperimentConfig.from_toml(example)):
@@ -219,11 +255,39 @@ class CheckpointTest(unittest.TestCase):
         resumed.save_evaluation(scores | {"win_rate": .7, "ascension": 10})
         self.assertEqual(read_experiment(resumed.best)["progress"]["best_win_rate"], .9)
 
+    def test_step_snapshots_include_completed_evaluation_and_next_gate(self) -> None:
+        spec = replace(self.config.evaluation, evaluate_initial=True, reward_gate_threshold=.25)
+        self.config = replace(self.config, evaluation=spec)
+        self.store = self.make_store(self.progress)
+        report = {"win_rate": 0, "act1_clear_rate": .25, "act3_reach_rate": 0, "ascension": 0,
+                  "complete": 128, "requested": 128, "interactions": 256}
+        self.progress.evaluation_pending = True
+        self.progress.evaluation_step_threshold = 0
+        self.store.save_initial()
+        self.store.save_evaluation(report)
+        initial = read_experiment(self.store.snapshots / "snapshot-000000000000.pt")
+        self.assertEqual(initial["environment_interactions"], 0)
+        self.assertEqual(initial["progress"]["last_evaluation"], report)
+
+        self.progress.evaluation_pending = True
+        self.progress.evaluation_step_threshold = 100
+        self.save_round(103, 104)
+        snapshot = self.store.snapshots / "snapshot-000000000100.pt"
+        self.assertFalse(snapshot.exists())
+        self.assertTrue(read_experiment(self.store.latest)["progress"]["evaluation_pending"])
+        self.store.config = replace(self.config, reward=TerminalRewardConfig(require_act1_clear=True))
+        self.store.save_evaluation(report | {"act1_clear_rate": 33 / 128})
+        saved = read_experiment(snapshot)
+        self.assertEqual(saved["environment_interactions"], 103)
+        self.assertTrue(saved["experiment_config"]["reward"]["require_act1_clear"])
+        self.assertFalse(saved["progress"]["evaluation_pending"])
+
     def test_evaluation_reports_act_reach_at_its_own_ascension(self) -> None:
         config = ExperimentConfig.from_dict({"game": {"ascension": 0}, "evaluation": {"episodes": 4, "ascension": 10}})
         trainer = SimpleNamespace(policies=SimpleNamespace(versions=PolicyVersions(1, 1, 1)))
-        episodes = [SimpleNamespace(termination="game_over", final_observation=SimpleNamespace(
-            act=act, victory=victory, floor=1)) for act, victory in ((0, False), (1, False), (2, False), (2, True))]
+        episodes = [SimpleNamespace(termination="game_over", act2_combat_wins=wins, final_observation=SimpleNamespace(
+            act=act, victory=victory, floor=1))
+            for act, victory, wins in ((0, False, 0), (1, False, 2), (2, False, 3), (2, True, 4))]
 
         def collect(requests, policies, *, policy_seeds):
             self.assertEqual([request["ascension"] for request in requests], [10] * 4)
@@ -233,6 +297,7 @@ class CheckpointTest(unittest.TestCase):
         collector = SimpleNamespace(collect=collect, profile=SimpleNamespace(interactions=100))
         outcome = evaluate(config, collector, trainer)
         self.assertEqual((outcome["win_rate"], outcome["act1_clear_rate"], outcome["act3_reach_rate"]), (.25, .75, .5))
+        self.assertEqual(outcome["act2_three_win_rate"], .5)
         episodes[-1].termination = "stuck"
         outcome = evaluate(config, collector, trainer)
         self.assertEqual((outcome["win_rate"], outcome["act1_clear_rate"], outcome["act3_reach_rate"]), (None, None, None))

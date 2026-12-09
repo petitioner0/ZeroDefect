@@ -31,6 +31,9 @@ public sealed class RunSession : IDisposable
     // 被放弃的会话里还挂着的选牌：等新局 CleanUp 把旧战斗取消后再取消它们（见 Begin）
     static readonly List<PendingCardChoice> _abandonedChoices = new();
     UiFlows? _uiFlows;
+    int _act2BossFloor = -1;
+    int _act2BossStartingMax;
+    Creature[] _act2BossEnemies = [];
 
     // 当前房间内的进度。房间对象变了就重置。
     AbstractRoom? _room;
@@ -346,6 +349,29 @@ public sealed class RunSession : IDisposable
     /// <summary>整局模式：通关；战斗模式：赢下这场战斗。战斗模式里限时假人（BattlewornDummyEventEncounter）到时间逃走不算赢：
     /// 战斗也结束了、玩家也活着，但事件的目标没达成，游戏走失败分支（第十三份外部评审，决策记录 206）。别的遭遇里敌人逃走不在此列</summary>
     public bool IsVictory => CombatOnly ? IsOver && !Me.Creature.IsDead && !DummyTimedOut() : State.IsGameOver && GameShim.LastRunVictory == true;
+
+    internal (int Remaining, int StartingMax)? ObserveAct2BossHealth(RunState state, DecisionKind decision, bool inCombat)
+    {
+        if (CombatOnly || state.CurrentActIndex != 1) return null;
+        if (decision == DecisionKind.GameOver && !IsVictory && state.TotalFloor == _act2BossFloor && _act2BossStartingMax > 0)
+            return (_act2BossEnemies.Sum(creature => Math.Max(0, creature.CurrentHp)), _act2BossStartingMax);
+
+        if (inCombat && _act2BossFloor != state.TotalFloor && state.Map is { } map
+            && (state.CurrentMapCoord == map.BossMapPoint.coord || state.CurrentMapCoord == map.SecondBossMapPoint?.coord)
+            && Me.Creature.CombatState is { } combat)
+        {
+            // Combat cleanup can detach the roster from the room. Keep the original units for the terminal frame.
+            var enemies = combat.Enemies.ToArray();
+            int startingMax = enemies.Sum(creature => creature.MaxHp);
+            if (startingMax > 0)
+            {
+                _act2BossFloor = state.TotalFloor;
+                _act2BossStartingMax = startingMax;
+                _act2BossEnemies = enemies;
+            }
+        }
+        return null;
+    }
 
     static bool DummyTimedOut()
     {

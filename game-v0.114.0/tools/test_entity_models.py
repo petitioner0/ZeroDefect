@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from sts2env import ActionKind, DecisionKind, Obs, TokenKind, Zone
 from sts2env.protocol import CAND_FEATS, FORMAT_VERSION, HEADER_INTS, TOK_FEATS, TOK_PRIV, MapPathData
-from sts2rl.entity_models import (CombatModel, ResourceModel, ResourceModelConfig, StrategicPath, collate_combat_observations,
-                                  collate_entity_observations)
+from sts2rl.entity_models import (CombatModel, CombatModelConfig, ResourceModel, ResourceModelConfig, StrategicPath,
+                                  collate_combat_observations, collate_entity_observations)
 from sts2rl.features import Ragged, collate_ragged
 from sts2rl.infer import decode_ragged, encode_ragged
 from sts2rl.model import ModelConfig, PolicyValueNet
@@ -72,6 +72,35 @@ class EntityModelTest(unittest.TestCase):
         torch.manual_seed(7)
         cls.combat = CombatModel().eval()
         cls.resource = ResourceModel().eval()
+
+    @torch.no_grad()
+    def test_combat_player_state_uses_permanent_deck_and_expected_scaling(self) -> None:
+        obs = combat_frame()
+        header = obs.header.copy()
+        header[2] += 2
+        header[8:10] = (24, 60)
+        entities = np.vstack((obs.tok_ints, [[TokenKind.CARD, 22, Zone.DECK, -1, 0]] * 2)).astype(np.int32)
+        numbers = np.pad(obs.tok_feats, ((0, 2), (0, 0)))
+        numbers[1, 3] = 1  # The combat pile copy does not count towards permanent upgrades.
+        numbers[-1, 3] = 2
+        obs = replace(obs, header=header, tok_ints=entities, tok_feats=numbers,
+                      tok_priv=np.zeros((len(entities), TOK_PRIV), dtype=np.float32))
+        direct = collate_entity_observations([obs])
+        reference = collate_combat_observations([CombatObservation.from_frame(obs)])
+        torch.testing.assert_close(direct.state.numbers["state"][1], reference.state.numbers["state"][1])
+        torch.testing.assert_close(direct.state.numbers["state"][1][0, 3:], torch.tensor([.4, 36., 2., 1.]))
+        model = CombatModel(CombatModelConfig(**asdict(self.combat.config))).eval()
+        projection_inputs = []
+        hook = model.encoder.projections["state"].register_forward_pre_hook(
+            lambda _module, args: projection_inputs.append(args[0].detach()))
+        try:
+            model.score(direct)
+        finally:
+            hook.remove()
+        expected = torch.cat((torch.tensor([.4]), torch.tensor([36., 2., 1.]).log1p()))
+        torch.testing.assert_close(projection_inputs[0][0, 3:], expected)
+        self.assertEqual(self.combat.encoder.projections["state"].in_features, 3)
+        self.combat.score(direct)
 
     def test_combat_arrays_match_reference_tokens_and_candidate_rows(self) -> None:
         obs = combat_frame()

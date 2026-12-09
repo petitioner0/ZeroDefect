@@ -53,7 +53,7 @@ class ModelsConfig:
         if "strategic_path_conditioning" in values:
             shared["strategic_path_conditioning"] = values.pop("strategic_path_conditioning")
         defaults = cls()
-        combat = EntityModelConfig(**(asdict(defaults.combat) | shared | values.pop("combat", {})))
+        combat = CombatModel._config_from_dict(asdict(defaults.combat) | shared | values.pop("combat", {}))
         resource = ResourceModel._config_from_dict(asdict(defaults.resource) | shared | values.pop("resource", {}))
         return cls(combat=combat, resource=resource, map=MapPolicyConfig(**values.pop("map", {})), **values)
 
@@ -66,13 +66,17 @@ class ExperimentRolloutConfig:
     infer_wait_ms: float = 0.0
     max_inference_batch: int = 64
     compact_observations: bool = True
+    card_reward_pick_to_skip_probability: float = 0.0
+    card_reward_pick_to_skip_choices: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if min(self.envs, self.groups_per_iteration) < 1 or self.group_size < 2:
             raise ValueError("需要至少一个环境、一个训练组，每组至少两局")
 
     def options(self, bf16: bool) -> RolloutOptions:
-        return RolloutOptions(self.infer_wait_ms, self.max_inference_batch, bf16)
+        return RolloutOptions(self.infer_wait_ms, self.max_inference_batch, bf16,
+                              self.card_reward_pick_to_skip_probability,
+                              tuple(self.card_reward_pick_to_skip_choices))
 
 
 @dataclass(frozen=True)
@@ -95,12 +99,19 @@ class EvaluationConfig:
     episodes: int = 8
     seed: int = 24113
     ascension: int | None = None
+    every_training_steps: int = 0
+    evaluate_initial: bool = False
+    reward_gate_threshold: float | None = None
+    act2_clear_gate_threshold: float | None = None
 
     def __post_init__(self) -> None:
-        if self.every_iterations < 0 or self.episodes < 1:
+        if self.every_iterations < 0 or self.every_training_steps < 0 or self.episodes < 1:
             raise ValueError("评估间隔必须非负，局数必须为正数")
         if self.ascension is not None and (type(self.ascension) is not int or not 0 <= self.ascension <= 10):
             raise ValueError("evaluation.ascension 必须为 0 到 10 的整数")
+        if any(value is not None and not 0 <= value <= 1
+               for value in (self.reward_gate_threshold, self.act2_clear_gate_threshold)):
+            raise ValueError("评估奖励门槛的比例必须在 [0, 1] 内")
 
 
 @dataclass(frozen=True)
@@ -168,6 +179,7 @@ class ExperimentProgress:
     best_win_rate: float | None = None
     evaluation_pending: bool = False
     last_evaluation: dict | None = None
+    evaluation_step_threshold: int | None = None
 
 
 def save_experiment(path: Path, config: ExperimentConfig, trainer: RoutedPPOTrainer, schedule: PlateauSchedule,

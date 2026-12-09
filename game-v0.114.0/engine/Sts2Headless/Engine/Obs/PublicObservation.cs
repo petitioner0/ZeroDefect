@@ -44,7 +44,8 @@ public sealed partial class Observation
         var state = RunSession.State;
         var player = state.Players[0];
         var combat = CombatManager.Instance.IsInProgress ? player.PlayerCombatState : null;
-        EncodeResources(state, player, combat);
+        var bossHealth = run.ObserveAct2BossHealth(state, d.Kind, combat != null);
+        EncodeResources(state, player, combat, bossHealth);
         if (combat != null) EncodeCombat(player, combat);
         else EncodeCreature(player.Creature, player);
 
@@ -95,7 +96,7 @@ public sealed partial class Observation
         }
     }
 
-    void EncodeResources(RunState state, Player player, PlayerCombatState? combat)
+    void EncodeResources(RunState state, Player player, PlayerCombatState? combat, (int Remaining, int StartingMax)? bossHealth)
     {
         Begin();
         _f[0] = state.CurrentActIndex; _f[1] = state.TotalFloor; _f[2] = state.AscensionLevel;
@@ -108,6 +109,11 @@ public sealed partial class Observation
         }
         _f[11] = player.PotionSlots.Count; _f[12] = player.Deck.Cards.Count;
         _f[14] = (int)(state.CurrentRoom?.RoomType ?? 0);
+        if (bossHealth is { } hp)
+        {
+            _f[17] = hp.Remaining;
+            _f[18] = hp.StartingMax;
+        }
         Emit(null, TokenKind.Global, Vocab.Id(player.Character), Zone.None, -1, Vocab.Id(state.Act));
         foreach (var card in player.Deck.Cards) EncodeCard(card, Zone.Deck);
         foreach (var relic in player.Relics) EncodeRelic(relic, Zone.Ally, 0);

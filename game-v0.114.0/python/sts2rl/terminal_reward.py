@@ -15,10 +15,21 @@ class GameResult:
     final_floor: int
     win: bool
     act2_combat_wins: int = 0
+    act1_cleared: bool = False
+    act2_cleared: bool = False
+    act2_boss_health: tuple[int, int] | None = None
 
     @property
     def rank_key(self) -> tuple[bool, int]:
         return self.win, 0 if self.win else self.final_floor
+
+    def reaches_act2_boss_hp_ratio(self, limit: float) -> bool:
+        if self.act2_cleared or self.win:
+            return True
+        if self.act2_boss_health is None:
+            return False
+        remaining, starting_max = self.act2_boss_health
+        return remaining <= limit * starting_max
 
 
 @dataclass(frozen=True)
@@ -39,6 +50,9 @@ class TerminalRewardConfig:
     alpha: float = 0.0
     binary_win_rate_threshold: float | None = None
     min_act2_combat_wins: int = 0
+    require_act1_clear: bool = False
+    require_act2_clear: bool = False
+    max_act2_boss_remaining_hp_ratio: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.alpha <= 1:
@@ -47,6 +61,9 @@ class TerminalRewardConfig:
             raise ValueError("胜率阈值必须在 [0, 1] 内")
         if type(self.min_act2_combat_wins) is not int or self.min_act2_combat_wins < 0:
             raise ValueError("第二幕最低战斗胜场数必须为非负整数")
+        limit = self.max_act2_boss_remaining_hp_ratio
+        if limit is not None and not 0 <= limit <= 1:
+            raise ValueError("第二幕 Boss 的剩余生命比例门槛必须在 [0, 1] 内")
 
     def effective_alpha(self, observed_win_rate: float | None = None) -> float:
         threshold = self.binary_win_rate_threshold
@@ -56,6 +73,13 @@ class TerminalRewardConfig:
             if threshold is not None and observed_win_rate > threshold:
                 return 1.0
         return self.alpha
+
+    def gate(self) -> dict[str, bool | int | float]:
+        gate = {"require_act1_clear": self.require_act1_clear, "min_act2_combat_wins": self.min_act2_combat_wins,
+                "require_act2_clear": self.require_act2_clear}
+        if self.max_act2_boss_remaining_hp_ratio is not None:
+            gate["max_act2_boss_remaining_hp_ratio"] = self.max_act2_boss_remaining_hp_ratio
+        return gate
 
 
 def terminal_rewards(results: Sequence[GameResult], policy_versions: PolicyVersions, *,
@@ -80,7 +104,11 @@ def terminal_rewards(results: Sequence[GameResult], policy_versions: PolicyVersi
         rank = ranks[result.rank_key]
         outcome = 1.0 if result.win else -1.0
         final = 1.0 if result.win else (1 - alpha) * rank + alpha * outcome
-        if result.act2_combat_wins < config.min_act2_combat_wins:
+        missed_act1_gate = config.require_act1_clear and not (result.act1_cleared or result.win)
+        missed_act2_gate = config.require_act2_clear and not (result.act2_cleared or result.win)
+        hp_limit = config.max_act2_boss_remaining_hp_ratio
+        missed_boss_hp_gate = hp_limit is not None and not result.reaches_act2_boss_hp_ratio(hp_limit)
+        if missed_act1_gate or missed_act2_gate or missed_boss_hp_gate or result.act2_combat_wins < config.min_act2_combat_wins:
             final = -1.0
         rewards.append(TerminalReward(result, group, rank, outcome, alpha, final, policy_versions))
     return tuple(rewards)

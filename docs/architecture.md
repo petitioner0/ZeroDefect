@@ -183,6 +183,9 @@ replay_batch_size = 64
 buffer_capacity = 4096
 replay_update_ratio = 0.25
 max_sample_age = 8
+reset_interval_steps = 1_000_000
 ```
 
 回放小批数按当轮实际 Combat PPO 更新次数乘以 `replay_update_ratio` 决定，累积小数额度。历史样本不足时可用较小的小批，空缓冲区时本轮整数额度跳过。日志 `combat_sil` 记录合格历史样本和抽中样本的年龄直方图、正误差比例、淘汰量，以及历史、上一轮与当前轮的终局楼层直方图。楼层按局计数。训练进程持有有界回放缓冲区，并在完整实验检查点里保存压缩回放和原始终局元数据。
+
+Combat SIL 默认在累计真实训练交互跨过每个百万步时，于该轮更新结束后清空回放缓冲区和剩余回放额度。该轮检查点保存空缓冲区，日志 `combat_sil.reset_at_training_steps` 记下跨过的阈值。`reset_interval_steps = 0` 可关闭定期清空。

@@ -27,7 +27,7 @@ RESOURCE_FIELDS = dict(
     option=0, board=3, cell=2,
 )
 _LEGACY_RESOURCE_STATE_WIDTH = 6
-_HP_RATIO_COLUMN = 6
+_LEGACY_COMBAT_STATE_WIDTH = 3
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,11 @@ class EntityModelConfig(EntityEncoderConfig):
     critic_hidden_size: int
     strategic_path_length: int
     strategic_path_conditioning: bool = True
+
+
+@dataclass(frozen=True)
+class CombatModelConfig(EntityModelConfig):
+    extended_observation: bool = True
 
 
 @dataclass(frozen=True)
@@ -99,7 +104,12 @@ def _pack_candidates(
 def collate_combat_observations(
     observations: Sequence[CombatObservation], *, device: torch.device | str | None = None,
 ) -> CombatBatch:
-    rows = [(obs.state, *obs.resources, *obs.battle, *obs.selection, *obs.strategic_path) for obs in observations]
+    rows = []
+    for obs in observations:
+        state = obs.state
+        if len(state.numbers) == _LEGACY_COMBAT_STATE_WIDTH:
+            state = replace(state, numbers=(*state.numbers, 0.0, 0.0, 0.0, 0.0))
+        rows.append((state, *obs.resources, *obs.battle, *obs.selection, *obs.strategic_path))
     state, refs = pack_states(rows, COMBAT_FIELDS, device)
     return CombatBatch(state, *_pack_candidates(observations, refs, device))
 
@@ -159,7 +169,18 @@ def collate_entity_observations(
 
 class CombatEncoder(TokenEncoder):
     def __init__(self, cfg: EntityModelConfig) -> None:
-        super().__init__(cfg, COMBAT_FIELDS, path_length=cfg.strategic_path_length, combat_cards=True)
+        extended = isinstance(cfg, CombatModelConfig) and cfg.extended_observation
+        fields = COMBAT_FIELDS if extended else COMBAT_FIELDS | {"state": _LEGACY_COMBAT_STATE_WIDTH}
+        super().__init__(cfg, fields, path_length=cfg.strategic_path_length, combat_cards=True)
+        self.extended_observation = extended
+        if extended:
+            self.raw_state[_LEGACY_COMBAT_STATE_WIDTH] = True
+
+    def forward(self, batch: StateTokens, path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
+        if not self.extended_observation:
+            rows, numbers = batch.numbers["state"]
+            batch = replace(batch, numbers=batch.numbers | {"state": (rows, numbers[:, :_LEGACY_COMBAT_STATE_WIDTH])})
+        return super().forward(batch, path)
 
 
 class ResourceEncoder(TokenEncoder):
@@ -169,7 +190,7 @@ class ResourceEncoder(TokenEncoder):
         super().__init__(cfg, fields, path_length=cfg.strategic_path_length)
         self.extended_observation = extended
         if extended:
-            self.raw_state[_HP_RATIO_COLUMN] = True
+            self.raw_state[_LEGACY_RESOURCE_STATE_WIDTH] = True
 
     def forward(self, batch: StateTokens, path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
         if not self.extended_observation:
@@ -252,6 +273,12 @@ class CombatModel(_EntityPolicy):
     config_section = "combat"
     encoder_type = CombatEncoder
     batch_type = CombatBatch
+
+    @classmethod
+    def _config_from_dict(cls, config: dict) -> EntityModelConfig:
+        if "extended_observation" in config:
+            return CombatModelConfig(**config)
+        return EntityModelConfig(**config)
 
 
 class ResourceModel(_EntityPolicy):

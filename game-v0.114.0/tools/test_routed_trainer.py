@@ -5,21 +5,22 @@ from math import ceil, isfinite
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
-from sts2env import Obs, VecEnv
+from sts2env import EntityVocabulary, Obs, VecEnv
 from sts2env.protocol import HEADER_INTS
 from sts2rl.combat_sil import CombatReplayBuffer, CombatSILConfig, sil_losses, update_combat_sil
 from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, EntityModelConfig, ResourceModel
-from sts2rl.group_rollout import GroupRolloutCollector
+from sts2rl.group_rollout import GroupRollout, GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyConfig, MapPolicyModel
-from sts2rl.routed_rollout import EMPTY_PATH, EpisodeTrajectory, PolicyVersions, RolloutStep, StepType, _Episode
-from sts2rl.routed_trainer import PPOConfig, RoutedPPOConfig, RoutedPPOTrainer, decision_gae
+from sts2rl.routed_rollout import EMPTY_PATH, EpisodeTrajectory, PolicyVersions, RolloutBatch, RolloutStep, StepType, _Episode
+from sts2rl.routed_trainer import PPOConfig, PPOStats, RoutedPPOConfig, RoutedPPOTrainer, decision_gae
 from sts2rl.terminal_reward import GameResult, terminal_rewards
 
 
@@ -127,6 +128,46 @@ class DecisionGAETest(unittest.TestCase):
 
 
 class CombatSILTest(unittest.TestCase):
+    def test_clears_sil_at_the_first_round_crossing_a_million_interactions(self) -> None:
+        torch.set_num_threads(1)
+        vocab_file = Path(__file__).resolve().parents[1] / "engine" / "catalog" / "vocab.txt"
+        vocab = EntityVocabulary(tuple(vocab_file.read_text(encoding="utf-8").splitlines()), {})
+        cfg = EntityModelConfig(len(vocab), 16, 1, 4, 32, True, 0., 16, 16, 32)
+        map_cfg = MapPolicyConfig(state_hidden_size=16, state_layers=1, state_ffn_dimension=32,
+                                  path_hidden_size=16, path_layers=1, path_ffn_dimension=32,
+                                  gnn_hidden_size=8, policy_hidden_size=16, critic_hidden_size=16)
+        trainer = RoutedPPOTrainer(CombatModel(cfg), ResourceModel(cfg), MapPolicyModel(vocab, map_cfg),
+                                   frozen_roles=frozenset((ModelRole.RESOURCE, ModelRole.MAP)))
+        legacy = trainer.state_dict()
+        del legacy["ppo_config"]["sil"]["reset_interval_steps"]
+        legacy["environment_interactions"] = 999_997
+        trainer.load_state_dict(legacy)
+
+        def train_round():
+            versions = trainer.policies.versions
+            rewards = terminal_rewards([GameResult(5, False), GameResult(7, False)], versions)
+            episodes = []
+            for index, reward in enumerate(rewards):
+                step = replace(gae_step(0, ModelRole.COMBAT, 0., reward=reward.final_reward,
+                                        terminated=True, battle_ended=True),
+                               episode_id=str(index), policy_version=versions.combat)
+                episodes.append(EpisodeTrajectory(str(index), (step,), timeline_observation(1, done=True),
+                                                  "game_over", terminal_reward=reward))
+            trainer.update((GroupRollout("group", "SEED", (1, 2), RolloutBatch(versions, tuple(episodes))),))
+
+        with patch.object(trainer, "_update_model", return_value=PPOStats(samples=2, updates=1)):
+            train_round()
+            self.assertEqual((trainer.environment_interactions, trainer.sil_stats.buffer_size), (999_999, 2))
+            self.assertEqual(trainer.state_dict()["sil_credit"], .25)
+            train_round()
+            self.assertEqual((trainer.environment_interactions, trainer.sil_stats.buffer_size), (1_000_001, 0))
+            self.assertEqual(trainer.sil_stats.reset_at_training_steps, 1_000_000)
+            self.assertEqual(trainer.state_dict()["sil_credit"], 0.)
+            self.assertEqual(trainer.state_dict()["optimizer_steps"]["combat"], 2)
+            train_round()
+            self.assertEqual((trainer.environment_interactions, trainer.sil_stats.buffer_size), (1_000_003, 2))
+            self.assertIsNone(trainer.sil_stats.reset_at_training_steps)
+
     def test_positive_error_and_detached_policy_weight(self) -> None:
         log_prob = torch.tensor([-1., -2., -3.], requires_grad=True)
         value = torch.tensor([.25, .5, .75], requires_grad=True)
@@ -194,7 +235,10 @@ class RoutedPPOTrainerTest(unittest.TestCase):
             result = trainer.run_iteration(collector, game_seeds, character="DEFECT", ascension=0, policy_seed=5)
             self.assertEqual(tuple(group.game_seed for group in result.groups), game_seeds)
             for group in result.groups:
-                outcomes = tuple(GameResult(episode.final_observation.floor, episode.final_observation.victory)
+                outcomes = tuple(GameResult(episode.final_observation.floor, episode.final_observation.victory,
+                                            episode.act2_combat_wins,
+                                            act1_cleared=episode.final_observation.act >= 1 or episode.final_observation.victory,
+                                            act2_cleared=episode.final_observation.act >= 2 or episode.final_observation.victory)
                                  for episode in group.batch.episodes)
                 self.assertEqual(len(outcomes), collector.k)
                 self.assertTrue(all(episode.terminal_reward.group_results == outcomes for episode in group.batch.episodes))

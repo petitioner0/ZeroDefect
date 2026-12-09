@@ -3,8 +3,8 @@ import argparse
 import hashlib
 import json
 import sys
-from collections import Counter
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from itertools import count
@@ -16,7 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sts2env import ActionKind, DecisionKind, EntityVocabulary, VecEnv
+from sts2env import ActionKind, DecisionKind, EntityVocabulary, Obs, VecEnv
 from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, ResourceModel, ResourceModelConfig
 from sts2rl.group_rollout import GroupRollout, GroupRolloutCollector
@@ -24,8 +24,9 @@ from sts2rl.map_policy import MapPolicyModel
 from sts2rl.plateau import PlateauSchedule
 from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
 from sts2rl.routed_experiment import ExperimentConfig, ExperimentProgress, read_experiment, restore_experiment, save_experiment
-from sts2rl.routed_rollout import RoutedRolloutCollector, policy_sampling_seeds
+from sts2rl.routed_rollout import EpisodeTrajectory, RoutedRolloutCollector, StepType, policy_sampling_seeds
 from sts2rl.routed_trainer import RoutedPPOConfig, RoutedPPOTrainer
+from sts2rl.terminal_reward import GameResult, TerminalRewardConfig
 
 
 def seeds(rng: Random, count: int) -> list[str]:
@@ -36,28 +37,31 @@ def seeds(rng: Random, count: int) -> list[str]:
 
 
 def card_reward_metrics(groups: Sequence[GroupRollout], vocab: EntityVocabulary) -> dict:
+    return reward_cards((episode for group in groups for episode in group.batch.episodes), vocab)
+
+
+def reward_cards(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary) -> dict:
     offered = Counter()
     picked = Counter()
     alternatives = Counter()
-    for group in groups:
-        for episode in group.batch.episodes:
-            for step in episode.steps:
-                obs = step.observation
-                if obs.decision != DecisionKind.CARD_REWARD:
-                    continue
-                actions = obs.actions
-                # Reward rows reference the offered card entity. Their own content ID can be PAD.
-                cards = {}
-                for action in actions:
-                    if action.kind == ActionKind.PICK_CARD_REWARD:
-                        content_id = obs.entity(action.source).content_id if action.source is not None else action.content_id
-                        cards[action.action_index] = vocab.key_for(content_id or vocab.UNKNOWN)
-                offered.update(set(cards.values()))
-                choice = actions[step.action_index]
-                if choice.kind == ActionKind.PICK_CARD_REWARD:
-                    picked[cards[step.action_index]] += 1
-                else:
-                    alternatives[vocab.key_for(choice.content_id)] += 1
+    for episode in episodes:
+        for step in episode.steps:
+            obs = step.observation
+            if obs.decision != DecisionKind.CARD_REWARD:
+                continue
+            actions = obs.actions
+            # Reward rows reference the offered card entity. Their own content ID can be PAD.
+            cards = {}
+            for action in actions:
+                if action.kind == ActionKind.PICK_CARD_REWARD:
+                    content_id = obs.entity(action.source).content_id if action.source is not None else action.content_id
+                    cards[action.action_index] = vocab.key_for(content_id or vocab.UNKNOWN)
+            offered.update(set(cards.values()))
+            choice = actions[step.action_index]
+            if choice.kind == ActionKind.PICK_CARD_REWARD:
+                picked[cards[step.action_index]] += 1
+            else:
+                alternatives[vocab.key_for(choice.content_id)] += 1
     total_picked = picked.total()
     decisions = total_picked + alternatives.total()
     return {"decisions": decisions, "picked": total_picked, "pick_rate": total_picked / decisions if decisions else None,
@@ -66,23 +70,122 @@ def card_reward_metrics(groups: Sequence[GroupRollout], vocab: EntityVocabulary)
                       for key, count in sorted(offered.items())}}
 
 
-def evaluate(config: ExperimentConfig, collector: RoutedRolloutCollector, trainer: RoutedPPOTrainer) -> dict:
+def floor_pass_rates(finals: Sequence[Obs]) -> dict:
+    exits = Counter(obs.floor for obs in finals)
+    wins = Counter(obs.floor for obs in finals if obs.victory)
+    reached = len(finals) - sum(count for floor, count in exits.items() if floor < 1)
+    rates = {}
+    for floor in range(1, max(exits, default=0) + 1):
+        cleared = reached - exits[floor] + wins[floor]
+        rates[floor] = {"reached": reached, "cleared": cleared, "reach_rate": reached / len(finals),
+                        "pass_rate": cleared / len(finals), "pass_if_reached": cleared / reached}
+        reached -= exits[floor]
+    return rates
+
+
+def resource_choices(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary) -> dict:
+    offered, chosen, forced = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
+    decisions, multi_option = Counter(), Counter()
+    for episode in episodes:
+        for step in episode.steps:
+            obs = step.observation
+            if (step.step_type != StepType.ENVIRONMENT or step.model != ModelRole.RESOURCE
+                    or obs.decision == DecisionKind.CARD_REWARD):
+                continue
+            keys = []
+            for action in obs.actions:
+                content = obs.entity(action.source).content_id if action.source is not None else action.content_id
+                if content in (0, vocab.UNKNOWN):
+                    content = action.content_id
+                detail = (vocab.key_for(content) if content not in (0, vocab.UNKNOWN)
+                          else obs.labels[action.action_index] if obs.labels else vocab.key_for(vocab.UNKNOWN))
+                keys.append(f"{action.kind.name}:{detail}")
+            context = obs.decision.name
+            choice = keys[step.action_index]
+            decisions[context] += 1
+            multi_option[context] += len(keys) > 1
+            offered[context].update(set(keys))
+            chosen[context][choice] += 1
+            if len(keys) == 1:
+                forced[context][choice] += 1
+    return {context: {"decisions": decisions[context], "multi_option_decisions": multi_option[context],
+                      "options": {key: {"offered": count, "chosen": chosen[context][key],
+                                        "forced": forced[context][key], "choice_rate": chosen[context][key] / count}
+                                  for key, count in sorted(options.items())}}
+            for context, options in sorted(offered.items())}
+
+
+def evaluate(config: ExperimentConfig, collector: RoutedRolloutCollector, trainer: RoutedPPOTrainer,
+             vocab: EntityVocabulary | None = None) -> dict:
     game, spec = config.game, config.evaluation
     rng = Random(spec.seed)
     ascension = game.ascension if spec.ascension is None else spec.ascension
     requests = [{"mode": "run", "character": game.character, "ascension": ascension,
-                 "game_mode": game.mode, "seed": seed} for seed in seeds(rng, spec.episodes)]
+                 "game_mode": game.mode, "seed": seed, "labels": vocab is not None} for seed in seeds(rng, spec.episodes)]
     policies = trainer.policies
-    rollout = collector.collect(requests, policies, policy_seeds=policy_sampling_seeds(spec.episodes, rng.getrandbits(32)))
-    finals = [episode.final_observation for episode in rollout.episodes
-              if episode.termination == "game_over" and episode.final_observation is not None]
+    policy_seeds = policy_sampling_seeds(spec.episodes, rng.getrandbits(32))
+    rollout = collector.collect(requests, policies, policy_seeds=policy_seeds)
+    completed = [episode for episode in rollout.episodes
+                 if episode.termination == "game_over" and episode.final_observation is not None]
+    finals = [episode.final_observation for episode in completed]
     complete = len(finals) == spec.episodes
-    return {"versions": asdict(policies.versions), "complete": len(finals), "requested": spec.episodes,
+    result = {"versions": asdict(policies.versions), "complete": len(finals), "requested": spec.episodes,
             "ascension": ascension, "win_rate": sum(obs.victory for obs in finals) / len(finals) if complete else None,
             "act1_clear_rate": sum(obs.act >= 1 or obs.victory for obs in finals) / len(finals) if complete else None,
             "act3_reach_rate": sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals) if complete else None,
+            "act2_clear_rate": sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals) if complete else None,
+            "act2_three_win_rate": sum(episode.act2_combat_wins >= 3 for episode in completed) / len(finals)
+            if complete else None,
             "floor_distribution": dict(Counter(obs.floor for obs in finals)),
+            "floor_pass_rates": floor_pass_rates(finals),
             "interactions": collector.profile.interactions}
+    if config.rollout.options(config.runtime.bf16).card_reward_skip_enabled:
+        result.update(card_reward_picks_eligible_for_skip=collector.profile.card_reward_picks_eligible_for_skip,
+                      card_reward_forced_skips=collector.profile.card_reward_forced_skips)
+    if vocab is not None:
+        result.update(card_rewards=reward_cards(rollout.episodes, vocab),
+                      resource_choices=resource_choices(rollout.episodes, vocab),
+                      episodes=[{"seed": request["seed"], "policy_seed": policy_seed,
+                                 "termination": episode.termination, "error": episode.error,
+                                 "final_floor": final.floor if final is not None else None,
+                                 "act": final.act if final is not None else None,
+                                 "victory": final.victory if final is not None else None,
+                                 "act2_combat_wins": episode.act2_combat_wins,
+                                 "card_reward_pick_to_skip_probability": episode.card_reward_pick_to_skip_probability}
+                                for request, policy_seed, episode in zip(requests, policy_seeds, rollout.episodes, strict=True)
+                                for final in (episode.final_observation,)])
+    hp_limit = config.reward.max_act2_boss_remaining_hp_ratio
+    if hp_limit is not None:
+        health = [obs.act2_boss_health_at_loss for obs in finals]
+        gated = [GameResult(obs.floor, obs.victory, act2_cleared=obs.act >= 2, act2_boss_health=boss)
+                 for obs, boss in zip(finals, health, strict=True)]
+        result.update(act2_boss_hp_gate_pass_rate=sum(row.reaches_act2_boss_hp_ratio(hp_limit) for row in gated) / len(finals)
+                      if complete else None,
+                      act2_boss_hp_losses_recorded=sum(boss is not None for boss in health))
+        if vocab is not None:
+            for entry, episode in zip(result["episodes"], rollout.episodes, strict=True):
+                final = episode.final_observation
+                entry["act2_boss_health_at_loss"] = final.act2_boss_health_at_loss if final is not None else None
+    return result
+
+
+def advance_reward_gate(reward: TerminalRewardConfig, evaluation: dict, threshold: float | None,
+                        *, act2_clear_threshold: float | None = None) -> TerminalRewardConfig:
+    if evaluation["complete"] != evaluation["requested"] or reward.require_act2_clear:
+        return reward
+    if reward.min_act2_combat_wins or reward.max_act2_boss_remaining_hp_ratio is not None:
+        if act2_clear_threshold is not None and evaluation["act2_clear_rate"] >= act2_clear_threshold:
+            return replace(reward, require_act1_clear=False, min_act2_combat_wins=0, require_act2_clear=True,
+                           max_act2_boss_remaining_hp_ratio=None)
+        return reward
+    if threshold is None:
+        return reward
+    if reward.require_act1_clear:
+        if evaluation["act2_three_win_rate"] >= threshold:
+            return replace(reward, require_act1_clear=False, min_act2_combat_wins=3)
+    elif evaluation["act1_clear_rate"] > threshold:
+        return replace(reward, require_act1_clear=True)
+    return reward
 
 
 def gpu_summary(device: torch.device) -> dict:
@@ -234,6 +337,8 @@ def main() -> None:
                 state["scheduler"]["states"]["resource"] = asdict(schedule.states[ModelRole.RESOURCE])
             progress = restore_experiment(state, trainer, schedule, rng, vocabulary_hash)
             del state
+        if rollout_options.card_reward_skip_enabled and ModelRole.RESOURCE not in trainer.frozen_roles:
+            parser.error("抓牌改跳过只用于冻结 Resource 的实验")
         if args.groups_per_iteration is not None:
             schedule.groups_per_iteration = args.groups_per_iteration
         if args.pause_auto_lr is not None:
@@ -260,12 +365,32 @@ def main() -> None:
         collector = GroupRolloutCollector(env, k=config.rollout.group_size, reward_config=config.reward,
                                           options=rollout_options, game_mode=config.game.mode)
         evaluator = RoutedRolloutCollector(env, rollout_options)
+        if config.evaluation.evaluate_initial and trainer.training_step == 0 and progress.last_evaluation is None:
+            progress.evaluation_pending = True
+            progress.evaluation_step_threshold = 0
         checkpoints.save_initial()
 
         def run_evaluation() -> tuple[dict, float, float]:
+            nonlocal config
             started, cpu_started = perf_counter(), process_time()
-            result = evaluate(config, evaluator, trainer)
+            threshold = progress.evaluation_step_threshold
+            result = evaluate(config, evaluator, trainer, vocab if threshold is not None else None)
             elapsed, cpu_elapsed = perf_counter() - started, process_time() - cpu_started
+            if threshold is not None:
+                if result["complete"] != result["requested"]:
+                    raise RuntimeError(f"{threshold:,} 步评估只完成 {result['complete']}/{result['requested']} 局")
+                result.update(threshold_training_interactions=threshold,
+                              training_interactions=trainer.environment_interactions,
+                              iteration=trainer.training_step, elapsed_seconds=elapsed)
+                gate_threshold = config.evaluation.reward_gate_threshold
+                act2_clear_threshold = config.evaluation.act2_clear_gate_threshold
+                if gate_threshold is not None or act2_clear_threshold is not None:
+                    reward = advance_reward_gate(config.reward, result, gate_threshold,
+                                                 act2_clear_threshold=act2_clear_threshold)
+                    result.update(reward_gate_before=config.reward.gate(), reward_gate_after=reward.gate())
+                    config = replace(config, reward=reward)
+                    collector.reward_config = reward
+                    checkpoints.config = config
             if device.type == "cuda":
                 progress.gpu_hours += elapsed / 3600
             checkpoints.save_evaluation(result)
@@ -282,6 +407,7 @@ def main() -> None:
                 torch.cuda.reset_peak_memory_stats(device)
             groups_used = schedule.groups_per_iteration
             previous_steps = trainer.environment_interactions
+            training_reward = config.reward
             result = trainer.run_iteration(collector, seeds(rng, groups_used), character=config.game.character,
                                            ascension=config.game.ascension, policy_seed=rng.getrandbits(32),
                                            observed_win_rate=progress.observed_win_rate)
@@ -290,7 +416,11 @@ def main() -> None:
             progress.reward_alpha = result.groups[0].batch.episodes[0].terminal_reward.alpha
             changes = schedule.step(trainer, result.stats, alpha=progress.reward_alpha)
             every = config.evaluation.every_iterations
-            progress.evaluation_pending = bool(every and trainer.training_step % every == 0)
+            every_steps = config.evaluation.every_training_steps
+            threshold = trainer.environment_interactions // every_steps * every_steps if every_steps else 0
+            progress.evaluation_step_threshold = threshold if threshold > previous_steps else None
+            progress.evaluation_pending = (progress.evaluation_step_threshold is not None
+                                           or bool(every and trainer.training_step % every == 0))
             elapsed, cpu_elapsed = perf_counter() - started, process_time() - cpu_started
             if device.type == "cuda":
                 progress.gpu_hours += elapsed / 3600
@@ -306,6 +436,14 @@ def main() -> None:
             act2_combat_wins = Counter(episode.act2_combat_wins for episode in episodes)
             act1_clear_rate = sum(obs.act >= 1 or obs.victory for obs in finals) / len(finals)
             act2_clear_rate = sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals)
+            hp_limit = training_reward.max_act2_boss_remaining_hp_ratio
+            boss_health_metrics = {}
+            if hp_limit is not None:
+                outcomes = [episode.terminal_reward.result for episode in episodes]
+                boss_health_metrics = {
+                    "training_act2_boss_hp_losses_recorded": sum(row.act2_boss_health is not None for row in outcomes),
+                    "training_act2_boss_hp_gate_passed": sum(row.reaches_act2_boss_hp_ratio(hp_limit) for row in outcomes),
+                }
 
             line = json.dumps({"iteration": trainer.training_step, "versions": asdict(result.versions),
                                "frozen_roles": sorted(role.value for role in trainer.frozen_roles),
@@ -314,11 +452,15 @@ def main() -> None:
                                "training_win_rate": progress.observed_win_rate, "reward_alpha": progress.reward_alpha,
                                "training_episodes": len(finals),
                                "training_act1_clear_rate": act1_clear_rate, "training_act2_clear_rate": act2_clear_rate,
-                               "min_act2_combat_wins": config.reward.min_act2_combat_wins,
+                               **training_reward.gate(),
+                               **boss_health_metrics,
                                "training_act2_combat_wins": dict(act2_combat_wins),
                                "training_final_floors": [obs.floor for obs in finals],
+                               "training_floor_pass_rates": floor_pass_rates(finals),
                                "training_floor_distribution": result.sil.current_final_floors, "evaluation": evaluation,
                                "card_rewards": card_reward_metrics(result.groups, vocab),
+                               "card_reward_pick_to_skip_by_group": [group.batch.episodes[0].card_reward_pick_to_skip_probability
+                                                                     for group in result.groups],
                                "rollout_groups": groups_used, "next_rollout_groups": schedule.groups_per_iteration,
                                "optimizer_steps": {role.value: count for role, count in trainer._optimizer_steps.items()},
                                "elapsed_seconds": elapsed, "learner_cpu_cores": cpu_cores,

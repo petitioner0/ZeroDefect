@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from math import log, log1p
 from random import Random
 from time import perf_counter, process_time
 from uuid import uuid4
@@ -15,7 +16,7 @@ import torch
 from torch import Tensor
 from torch.distributions import Categorical
 
-from sts2env import EngineError, Obs, TokenKind, VecEnv
+from sts2env import ActionKind, DecisionKind, EngineError, Obs, TokenKind, VecEnv
 from sts2env.protocol import FORMAT_VERSION
 
 from .decision_router import ModelRole, route_decision
@@ -23,6 +24,7 @@ from .entity_models import CombatModel, EntityBatch, ResourceModel, StrategicPat
 from .map_gnn import MapTopology
 from .map_planning import MapDecision, PlannedPath, PlanningGraph
 from .map_policy import MapPolicyBatch, MapPolicyModel, collate_map_steps
+from .policy_observation import CARD_REWARD_SKIP_ID
 from .terminal_reward import TerminalReward
 from .precision import network_precision
 
@@ -133,6 +135,7 @@ class EpisodeTrajectory:
     terminal_reward: TerminalReward | None = None
     bootstrap_value: float | None = None
     act2_combat_wins: int = 0
+    card_reward_pick_to_skip_probability: float = 0.0
 
     def for_model(self, model: ModelRole) -> tuple[RolloutStep, ...]:
         return tuple(step for step in self.steps if step.model == model)
@@ -149,10 +152,24 @@ class RolloutOptions:
     infer_wait_ms: float = 0.0
     max_inference_batch: int = 64
     bf16: bool = False
+    card_reward_pick_to_skip_probability: float = 0.0
+    card_reward_pick_to_skip_choices: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if self.infer_wait_ms < 0 or self.max_inference_batch < 1:
             raise ValueError("推理等待不能为负，推理批容量必须为正")
+        probabilities = (self.card_reward_pick_to_skip_probability, *self.card_reward_pick_to_skip_choices)
+        if any(not 0 <= probability <= 1 for probability in probabilities):
+            raise ValueError("抓牌改跳过的概率必须在 [0, 1] 内")
+
+    @property
+    def card_reward_skip_enabled(self) -> bool:
+        return any(self.card_reward_pick_to_skip_choices or (self.card_reward_pick_to_skip_probability,))
+
+    def draw_card_reward_skip_probability(self, seed: int) -> float:
+        if self.card_reward_pick_to_skip_choices:
+            return Random(f"card reward skip:{seed}").choice(self.card_reward_pick_to_skip_choices)
+        return self.card_reward_pick_to_skip_probability
 
 
 @dataclass
@@ -178,6 +195,8 @@ class RolloutProfile:
     batch_rows: dict[str, int] = field(default_factory=dict)
     batch_counts: dict[str, int] = field(default_factory=dict)
     batch_max: dict[str, int] = field(default_factory=dict)
+    card_reward_picks_eligible_for_skip: int = 0
+    card_reward_forced_skips: int = 0
 
 
 @dataclass(frozen=True)
@@ -202,6 +221,7 @@ class _ActivePath:
 @dataclass
 class _Episode:
     policy_rng: torch.Generator = field(repr=False)
+    card_reward_pick_to_skip_probability: float = 0.0
     episode_id: str = field(default_factory=lambda: uuid4().hex)
     steps: list[RolloutStep] = field(default_factory=list)
     counts: dict[ModelRole, int] = field(default_factory=lambda: defaultdict(int))
@@ -238,7 +258,8 @@ class _Episode:
     def finish(self, termination: str, error: str | None = None, *,
                bootstrap_value: float | None = None) -> EpisodeTrajectory:
         return EpisodeTrajectory(self.episode_id, tuple(self.steps), self.observation, termination, error,
-                                 bootstrap_value=bootstrap_value, act2_combat_wins=self.act2_combat_wins)
+                                 bootstrap_value=bootstrap_value, act2_combat_wins=self.act2_combat_wins,
+                                 card_reward_pick_to_skip_probability=self.card_reward_pick_to_skip_probability)
 
 
 def collate_path_contexts(paths: Sequence[PathContext], width: int, device: torch.device) -> StrategicPath:
@@ -295,7 +316,8 @@ class RoutedRolloutCollector:
                 cfg = model.config
                 graph = self._topology(obs, cfg.topology_cache_size)
                 decision = PlanningGraph(obs, graph, cfg.path_max_length).initial
-                batch = collate_map_steps([obs], [decision], cfg.lookahead_depth, device=device, use_gnn=cfg.use_gnn)
+                batch = collate_map_steps([obs], [decision], cfg.lookahead_depth, device=device, use_gnn=cfg.use_gnn,
+                                          extended_observation=cfg.extended_observation)
                 _, value = model.score(batch, parameter_version=policies.versions[role])
             else:
                 context = episode.path.context if episode.path else EMPTY_PATH
@@ -303,9 +325,34 @@ class RoutedRolloutCollector:
                 _, value = model.score(collate_entity_observations([obs], paths=paths, device=device))
         return value.item()
 
+    def _sample_action(self, obs: Obs, log_probs: Tensor, generator: torch.Generator,
+                       probability: float) -> tuple[int, float]:
+        action = torch.multinomial(log_probs.exp(), 1, generator=generator).item()
+        if obs.decision != DecisionKind.CARD_REWARD or not (probability or self.options.card_reward_pick_to_skip_choices):
+            return action, log_probs[action].item()
+        candidates = obs.cand_ints[:obs.num_actions]
+        kinds = candidates[:, 0]
+        skip_rows = np.flatnonzero((kinds == ActionKind.CARD_REWARD_ALT) & (candidates[:, 3] == CARD_REWARD_SKIP_ID))
+        if not skip_rows.size:
+            return action, log_probs[action].item()
+        skip = int(skip_rows[0])
+        picks = kinds == ActionKind.PICK_CARD_REWARD
+        if picks[action]:
+            self.profile.card_reward_picks_eligible_for_skip += 1
+            if probability == 0 or torch.rand((), generator=generator).item() >= probability:
+                return action, log_probs[action].item() + log1p(-probability)
+            self.profile.card_reward_forced_skips += 1
+            action = skip
+        if action == skip and probability:
+            # The executed skip receives mass from the original skip and overridden picks.
+            redirected = log_probs[picks].logsumexp(0) + log(probability)
+            return skip, torch.logaddexp(log_probs[skip], redirected).item()
+        return action, log_probs[action].item()
+
     @torch.inference_mode()
     def collect(self, requests: Sequence[dict], policies: RolloutPolicies, *,
-                max_steps: int | None = None, policy_seeds: Sequence[int] | None = None) -> RolloutBatch:
+                max_steps: int | None = None, policy_seeds: Sequence[int] | None = None,
+                card_reward_skip_probabilities: Sequence[float] | None = None) -> RolloutBatch:
         if not requests or not len(self.env) or self.env.pending:
             raise ValueError("采样需要空闲的 VecEnv 和至少一个请求")
         if max_steps is not None and max_steps < 1:
@@ -314,6 +361,10 @@ class RoutedRolloutCollector:
         seeds = policy_sampling_seeds(len(requests)) if policy_seeds is None else tuple(policy_seeds)
         if len(seeds) != len(requests) or len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
             raise ValueError("每条轨迹需要一个不同的 32 位无符号策略采样种子")
+        skip_probabilities = (tuple(self.options.draw_card_reward_skip_probability(seed) for seed in seeds)
+                              if card_reward_skip_probabilities is None else tuple(card_reward_skip_probabilities))
+        if len(skip_probabilities) != len(requests) or any(not 0 <= probability <= 1 for probability in skip_probabilities):
+            raise ValueError("每条轨迹的抓牌改跳过概率必须在 [0, 1] 内")
         self.profile = profile = RolloutProfile()
         started, cpu_started = perf_counter(), process_time()
         decode_started = self.env.decode_seconds
@@ -331,7 +382,8 @@ class RoutedRolloutCollector:
             if index is None:
                 return
             request = requests[index]
-            active[slot] = (index, _Episode(torch.Generator(device="cpu").manual_seed(seeds[index])))
+            active[slot] = (index, _Episode(torch.Generator(device="cpu").manual_seed(seeds[index]),
+                                            skip_probabilities[index]))
             reset = {"auto_gold": False, "auto_relics": False} | request
             self.env.send(slot, dict(reset, op="reset", obs_format=FORMAT_VERSION, map_moves_only=True, auto_single=False))
 
@@ -429,9 +481,10 @@ class RoutedRolloutCollector:
                     began = perf_counter()
                     for row, (slot, obs, context, episode, value) in enumerate(zip(slots, observations, contexts, episodes, values)):
                         row_log_probs = log_probs[row, :obs.num_actions]
-                        action = torch.multinomial(row_log_probs.exp(), 1, generator=episode.policy_rng).item()
+                        action, action_log_prob = self._sample_action(
+                            obs, row_log_probs, episode.policy_rng, episode.card_reward_pick_to_skip_probability)
                         episode.pending = RolloutStep(
-                            obs, context, b"\x01" * obs.num_actions, action, row_log_probs[action].item(), value, role,
+                            obs, context, b"\x01" * obs.num_actions, action, action_log_prob, value, role,
                             episode.episode_id, obs.steps, episode.counts[role], version, gamma=gamma, gae_lambda=lam,
                         )
                         self.env.send_step(slot, action)
@@ -494,7 +547,8 @@ def collate_ppo_steps(steps: tuple[RolloutStep, ...], model: PolicyModel, versio
     path = None
     if isinstance(model, MapPolicyModel):
         inputs = collate_map_steps(observations, [step.map_decision for step in steps],
-                                   model.config.lookahead_depth, device=device, use_gnn=model.config.use_gnn)
+                                   model.config.lookahead_depth, device=device, use_gnn=model.config.use_gnn,
+                                   extended_observation=model.config.extended_observation)
     else:
         inputs = collate_entity_observations(observations, device=device)
         if model.config.strategic_path_conditioning:

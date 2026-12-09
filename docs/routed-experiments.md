@@ -29,7 +29,7 @@
 | `[rollout]` | `envs`、`group_size`、`groups_per_iteration`、`infer_wait_ms`、`max_inference_batch`、`compact_observations`。 |
 | `[ppo]` | 规划折扣 `gamma_plan=1`、规划 GAE `lambda_plan=1`，以及 `virtual_*` 和 `environment_*` 策略、价值损失权重，权重默认均为 1。 |
 | `[ppo.defaults]`、`[ppo.combat]`、`[ppo.resource]`、`[ppo.map]` | 每个模型的 PPO 超参数，包括 `gamma_env` 和 `lambda_env`。旧键 `gamma` 和 `gae_lambda` 仍可读取。 |
-| `[reward]`、`[sil]` | Alpha、可选二元切换阈值，Combat SIL 的 `enable`、回放容量、批大小与年龄。 |
+| `[reward]`、`[sil]` | Alpha、可选二元切换阈值，Combat SIL 的 `enable`、回放容量、批大小、年龄与清空间隔。 |
 | `[schedule]`、`[schedule.defaults]`、`[schedule.combat]` 等 | 自动调度暂停、Group 数上限和每个模型的 Plateau 指标与门槛。 |
 | `[runtime]`、`[evaluation]` | 设备、BF16、线程、随机种子，以及独立评估的难度、间隔、局数和固定 Seed。 |
 | `[checkpoint]` | 保存根目录、各类检查点路径、归档周期与能力门槛。 |
@@ -39,6 +39,14 @@
 `--map-rollout-device cpu` 将 Map 的冻结采样策略放在 CPU。Combat、Resource 和三个模型的 PPO 更新继续使用 `[runtime] device`。也可在 TOML 中设置 `map_rollout_device`。
 
 `--map-cuda-graphs` 为 CUDA 上的 Map 采样按路径批大小和长度分桶，启用 Path Transformer 的固定形状回放。GPU 保存各环境的路径前缀张量，可达集合和逐环境随机抽样仍在主机端推进。可用 `--no-map-cuda-graphs` 覆盖检查点中的设置。
+
+`[rollout] card_reward_pick_to_skip_probability` 默认为 `0`。冻结 Resource 时可将它设为正数。在卡牌奖励页面，Resource 抽中某张牌且有合法的 `ALT:SKIP` 时，采样器按此概率改为执行跳过。训练和定期评估均记录可改写的抓牌次数和实际强制跳过次数。
+
+冻结 Resource 时也可配置 `[rollout] card_reward_pick_to_skip_choices = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]`。列表启用后，训练每个 Group 开局等概率抽一档，组内各局全程共用该概率。独立评估的每局按其策略种子抽一档，局内沿用。训练日志记录每个 Group 的档位，评估明细记录每局的档位。
+
+`[reward] require_act1_clear = true` 为第一幕设置奖励门槛。引擎终局已进入第二幕或已通关时使用原奖励，第一幕战败的终局奖励固定为 `-1`。
+
+`[reward] min_act2_combat_wins = 3` 要求第二幕赢满三场战斗，低于该门槛的终局奖励固定为 `-1`。Combat SIL 的 `[sil] reset_interval_steps` 默认为 `1_000_000`。累计真实训练交互跨过整百万的轮次完成更新后，清空回放缓冲区和回放额度，保留 Adam 状态。
 
 ### 学习率与断点
 
@@ -86,6 +94,14 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 
 评估固定游戏与策略采样的 Seed，使用当前发布的策略和独立整局。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 可关闭评估。`best_min_win_rate_delta` 默认 `0.05`。
 
+`evaluation.every_training_steps` 默认为 `0`。设为正数时，在累计训练交互首次跨过对应倍数的 PPO 轮次后评估。只按训练交互评估时，将 `evaluation.every_iterations` 设为 `0`。每次交互里程碑的报告保存在 `evaluations/evaluation-<阈值>.json`，记录触发阈值、实际训练步数、逐局结果、卡牌奖励以及各 Resource 选项的可选次数、选中次数和选中率。
+
+`evaluation.evaluate_initial = true` 在首次采样前完成 0 步评估和对应快照。设置 `evaluation.reward_gate_threshold` 后，步数里程碑的完整评估可推进奖励门槛。第一幕通关率严格超过该值时启用第一幕门槛，之后第二幕至少三胜的全局比例达到该值时改用三胜门槛。每次完整评估最多推进一级。对齐评估周期与快照周期后，快照保存评估结果和下一轮使用的门槛，可直接恢复。
+
+`evaluation.act2_clear_gate_threshold` 可在第二幕三胜门槛阶段继续监测第二幕 Boss 通过率。完整检查点评估达到该比例后，下一轮使用 `reward.require_act2_clear`。通过率使用进入第三幕或通关的局数除以全部评估局数。
+
+`reward.max_act2_boss_remaining_hp_ratio` 启用第二幕 Boss 血量门槛。击败该 Boss，或战败结算时的剩余血量不超过开场最大血量合计乘以该比例，沿用原终局回报。其余终局回报为 `-1`。同时配置 `evaluation.act2_clear_gate_threshold` 时，达到评估阈值的检查点会切换到抵达第三幕门槛。
+
 | 里程碑 | 达成条件 |
 | --- | --- |
 | C0 | 首轮采样前的随机初始化权重。 |
@@ -104,6 +120,8 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 JSONL 记录训练和评估交互量、每模型参数量、学习率、损失、KL、熵、裁剪比例、梯度范数和有效样本数。Explained Variance 比较采样时的旧 Value 与当前 GAE Return，Return 方差为零时记为空。评估记录难度、完成局数、胜率、通过第一幕与到达第三幕的比例，以及真实终局楼层分布。未凑齐真实终局时，各比例记为空。GPU Hours 是 CUDA 轮次的运行时长，GPU 利用率字段是设备级采样，缺少 CUDA 或遥测依赖时为空。环境进程与 Python 的 CPU 时间、IPC 等待、Python 发包和解码、组批、前向与抽样耗时分别记录。
 
 每轮的 `card_rewards` 记录本轮训练采样中的卡牌奖励决策数、抓牌次数和整体抓牌率，`alternatives` 分别记录跳过、重抽等选项。`cards` 按词表牌名记录每张牌的 `offered`、`picked` 和 `pick_rate`。同一张牌在同一决策中重复出现时只计一次。汇总多轮时先分别加总选中次数与出现次数，再相除。
+
+`training_floor_pass_rates` 逐层记录到达与通过局数、占本轮所有局的比例，以及到达该层后通过的比例。进入更高楼层或在本层通关都计为通过。
 
 ### 短时性能测试
 

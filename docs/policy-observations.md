@@ -29,7 +29,7 @@ v0.114.0 三策略按当前决策路由。Combat 处理出牌、回合结束和�
 
 | 字段和基数 | 内容 ID、Context 与动态字段 | 来源 |
 | --- | --- | --- |
-| `combat_state` × 1 | 角色 ID，Context 为战斗主界面或战斗选牌。数值 `[turn, energy, max_energy]`，`k=3`。本 Token 作状态读出。 | `Global` 的角色与战斗字段 |
+| `combat_state` × 1 | 角色 ID，Context 为战斗主界面或战斗选牌。`g0` 使用 `[turn, energy, max_energy]`，`k=3`。`g1` 启用 `extended_observation` 后追加 `[hp_ratio, missing_hp, deck_size, upgraded_card_count]`，`k=7`。`hp_ratio` 保留原值，其余新增字段用 `log1p`。本 Token 作状态读出。 | `Global`、HP 头字段、永久牌组 |
 | `run_context` × 1 | 数值 `[gold, ascension, potion_capacity]`，`k=3`。玩家 HP 和 MaxHP 直接读对应场上生物 Token。公开幕和 Boss 各用内容 ID Token，Boss 用首战或次战 Context。 | `Global`、Boss 头字段 |
 | `creatures[]` | 角色或敌人 ID，Context 为玩家、友方或敌方。数值 `[hp, max_hp, hp_known, block, alive, hittable, reviving]`，`k=7`。隐藏血量时 HP、MaxHP 置 0，以 `hp_known` 区分。已公开的阶段可挂所属生物，数值 `[phase]`，`k=1`。 | `EncodeCreature` |
 | `powers[]`、`intents[]` | Power 或旋律附所属生物，数值 `[amount, display_amount]`，`k=2`。朝向作该 Power 的 Context，扎穿的公开计数用 `[arrow_count, hit_count]`，`k=2` 的专属投影。已亮出的攻击意图数值 `[damage_per_hit, hits]`，状态意图数值 `[status_count]`，其他意图由内容 ID 表示。 | `EncodeCreature`、`EncodeAttachedState` |
@@ -63,7 +63,7 @@ Resource 的玩家状态直接取自持久资源字段。牌组记录逐实例�
 
 | 字段和基数 | 内容 ID、Context 与动态字段 | 来源 |
 | --- | --- | --- |
-| `map_state` × 1 | 角色 ID，数值 `[hp, max_hp, gold, ascension, floor, potion_capacity, free_travel_uses]`，`k=7`。本 Token 作状态读出。当前幕和已公开的 Boss 用内容 Token。 | `Global`、Boss 头字段、路径区段 |
+| `map_state` × 1 | 角色 ID，数值 `[hp, max_hp, gold, ascension, floor, potion_capacity, free_travel_uses]`，`k=7`。`extended_observation=true` 时追加 `hp_ratio`、`missing_hp`、`deck_size`、`upgraded_card_count`，`k=11`。血量比例保留原值，后三项做 `log1p`，牌组计数取永久牌组。本 Token 作状态读出。当前幕和已公开的 Boss 用内容 Token。 | `Global`、Boss 头字段、路径区段 |
 | `deck[]`、`relics[]`、`potions[]` | 每张永久牌的 ID、升级及当前持久附属状态，每件遗物的 ID、跨房间计数和状态，每瓶药水的 ID。数值字段同 Resource 对应持有资源行，由 Map 自己的投影编码。 | 永久资源行 |
 | `dag.nodes[]` | `node_id` 用于建图，`node_type_id` 用于 Embedding，`layer` 用于逆序 GNN。节点状态 Token 包含 `[layer, visited, selectable, current]`，`k=4`，公开任务 ID 关联节点。开局无当前节点时所有 `current` 均为假。 | `EncodeMap` |
 | `dag.edges[]` | 永久后继边，包括强制 Boss 连线。飞靴额外边由规划器结合公开的剩余次数计算。 | `MapPaths.Children` |

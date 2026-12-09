@@ -1,11 +1,12 @@
 """Publish resumable checkpoints at routed PPO and evaluation boundaries."""
+import json
 from dataclasses import replace
 from pathlib import Path
 from random import Random
 from time import time, time_ns
 
 from .plateau import PlateauSchedule
-from .routed_experiment import (CheckpointConfig, ExperimentConfig, ExperimentProgress, copy_experiment,
+from .routed_experiment import (CheckpointConfig, ExperimentConfig, ExperimentProgress, _atomic_write, copy_experiment,
                                 read_experiment, save_experiment)
 from .routed_trainer import RoutedPPOTrainer
 
@@ -51,6 +52,7 @@ class RoutedCheckpointStore:
         self.latest = (root / (paths.latest_path or "latest.pt")).resolve()
         self.backups = (root / paths.backup_dir).resolve()
         self.snapshots = (root / paths.snapshot_dir).resolve()
+        self.evaluations = root / "evaluations"
         self.best = (root / paths.best_dir / "best.pt").resolve()
         milestone_dir = (root / paths.milestone_dir).resolve()
         self.milestones = tuple(milestone_dir / f"milestone-C{level}.pt" for level in range(8))
@@ -94,17 +96,34 @@ class RoutedCheckpointStore:
             self.progress.last_backup_at = now
         interval = paths.snapshot_interval_steps
         threshold = steps // interval * interval
-        if previous_steps < threshold:
+        if previous_steps < threshold and not (self._snapshot_after_evaluation(threshold)
+                                               and self.progress.evaluation_step_threshold == threshold):
             archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         self._publish(archives)
         _prune(self.backups, "backup", 3)
-        _prune(self.snapshots, "snapshot", 5)
+        _prune(self.snapshots, "snapshot", 6 if self.config.evaluation.evaluate_initial else 5)
+
+    def _snapshot_after_evaluation(self, threshold: int) -> bool:
+        spec = self.config.evaluation
+        if threshold == 0:
+            return spec.evaluate_initial
+        gate_enabled = (spec.reward_gate_threshold is not None or spec.act2_clear_gate_threshold is not None
+                        or self.config.reward.max_act2_boss_remaining_hp_ratio is not None)
+        return gate_enabled and threshold % self.config.checkpoint.snapshot_interval_steps == 0
 
     def save_evaluation(self, evaluation: dict) -> None:
+        threshold = self.progress.evaluation_step_threshold
+        if threshold is not None:
+            report = self.evaluations / f"evaluation-{threshold:012d}.json"
+            payload = json.dumps(evaluation, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            _atomic_write(report, lambda file: file.write(payload.encode("utf-8")))
         self.progress.evaluation_pending = False
+        self.progress.evaluation_step_threshold = None
         self.progress.evaluation_interactions += evaluation["interactions"]
         self.progress.last_evaluation = evaluation
         archives = []
+        if threshold is not None and self._snapshot_after_evaluation(threshold):
+            archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         rate = evaluation["win_rate"]
         if rate is not None and evaluation["complete"] == evaluation["requested"]:
             config = self.config.checkpoint
@@ -118,3 +137,5 @@ class RoutedCheckpointStore:
                 self.progress.best_win_rate = rate
                 archives.extend((self.best.with_name(f"best-{time_ns()}.pt"), self.best))
         self._publish(archives)
+        if threshold is not None and self._snapshot_after_evaluation(threshold):
+            _prune(self.snapshots, "snapshot", 6 if self.config.evaluation.evaluate_initial else 5)

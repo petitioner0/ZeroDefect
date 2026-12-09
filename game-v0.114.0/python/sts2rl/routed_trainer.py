@@ -294,6 +294,14 @@ class RoutedPPOTrainer:
         current_floors = Counter(episode.terminal_reward.result.final_floor for episode in episodes)
         previous_floors = self.sil_stats.current_final_floors if self.sil_stats is not None else {}
         sil_config = self.config.sil
+        next_interactions = self._environment_interactions + sum(
+            step.step_type == StepType.ENVIRONMENT for episode in episodes for step in episode.steps
+        )
+        reset_at = None
+        if sil_config.enabled and not combat_frozen and sil_config.reset_interval_steps:
+            threshold = next_interactions // sil_config.reset_interval_steps * sil_config.reset_interval_steps
+            if self._environment_interactions < threshold:
+                reset_at = threshold
         stats = {}
         optimizer_states = {}
         try:
@@ -316,7 +324,9 @@ class RoutedPPOTrainer:
             next_versions = PolicyVersions(**{role.value: versions[role] + int(stats[role].updates > 0)
                                                for role in ModelRole})
             next_policies = self._capture(next_versions) if next_versions != versions else published
-            if sil_config.enabled and not combat_frozen:
+            if reset_at is not None:
+                self._combat_replay.clear()
+            elif sil_config.enabled and not combat_frozen:
                 self._combat_replay.record(episodes, iteration=iteration)
         except Exception:
             for role, optimizer_state in optimizer_states.items():
@@ -326,20 +336,19 @@ class RoutedPPOTrainer:
             raise
         self._policies = next_policies
         self._completed_iterations = iteration
-        self._environment_interactions += sum(
-            step.step_type == StepType.ENVIRONMENT for episode in episodes for step in episode.steps
-        )
+        self._environment_interactions = next_interactions
         for role in ModelRole:
             self._optimizer_steps[role] += stats[role].updates
         self._optimizer_steps[combat] += replay_stats.updates
         if not combat_frozen:
-            self._sil_credit = budget - batches
+            self._sil_credit = 0.0 if reset_at is not None else budget - batches
         self.sil_stats = CombatSILStats(
             replay=replay_stats, buffer_size=len(self._combat_replay), expired_samples=expired,
             historical_ages=dict(Counter(sample.age_at(iteration) for sample in historical)),
             historical_final_floors=dict(Counter(historic_floors.values())), previous_final_floors=previous_floors,
             current_final_floors=dict(current_floors),
             buffer_observation_bytes_estimate=self._combat_replay.observation_bytes_estimate,
+            reset_at_training_steps=reset_at,
         )
         return stats
 
@@ -462,11 +471,14 @@ class RoutedPPOTrainer:
                 "sil_replay": self._combat_replay.state_dict()}
 
     def load_state_dict(self, state: dict) -> None:
-        if state["ppo_config"] != asdict(self.config):
+        if RoutedPPOConfig.from_dict(state["ppo_config"]) != self.config:
             raise ValueError("检查点的 PPO/SIL 配置与训练器不一致")
         self.frozen_roles = frozenset(ModelRole(role) for role in state.get("frozen_roles", ()))
         for role, model in self._models.items():
-            if state["model_configs"][role.value] != asdict(model.config):
+            saved_config = state["model_configs"][role.value]
+            if role == ModelRole.MAP:
+                saved_config = {"extended_observation": False} | saved_config
+            if saved_config != asdict(model.config):
                 raise ValueError(f"{role} 检查点的模型配置不一致")
             model.load_state_dict(state["models"][role.value])
             self._optimizers[role].load_state_dict(state["optimizers"][role.value])

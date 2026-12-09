@@ -8,12 +8,12 @@ from torch import Tensor
 
 from sts2env import ActionKind, DecisionKind, Obs, TokenKind, Zone
 
-from .policy_observation import Context, ROOM_TYPES, _COMBAT_GROWTH, _COMBAT_PILES, _IDS, _TINKER_TYPES
+from .policy_observation import Context, ROOM_TYPES, _COMBAT_GROWTH, _COMBAT_PILES, _IDS, _TINKER_TYPES, _player_state_features
 from .policy_tokens import StateTokens
 
 
 COMBAT_FIELDS = dict(
-    state=3, run=3, act=0, boss=0, creature=7, phase=1, power=2, impaled=2,
+    state=7, run=3, act=0, boss=0, creature=7, phase=1, power=2, impaled=2,
     attack_intent=2, status_intent=1, intent=0, stars=1, orb_capacity=1, arrows=2, orb=3,
     card=11, growth=1, known_draw=1, enchantment=2, affliction=1, customization=2, rider=0,
     relic=4, counter=1, relic_hp=2, potion=0, selection=4, hint=0, path=0,
@@ -88,7 +88,8 @@ def _project(observations: Sequence[Obs], paths: Sequence[tuple[int, ...]], leng
     head = floats[g]
     decisions = np.asarray([obs.decision for obs in observations])
     emit("state", batch, 0, content[g], Context.PAGE + decisions * ROOM_TYPES,
-         ref=g, parent=owner[g], values=head[:, [9, 6, 7]])
+         ref=g, parent=owner[g], values=np.column_stack((head[:, [9, 6, 7]],
+                                                         [_player_state_features(obs) for obs in observations])))
     emit("run", batch, 1, values=head[:, [3, 2, 11]])
     has_map = np.zeros(len(batch), dtype=np.bool_)
     has_map[frame[kind == TokenKind.MAP_NODE]] = True

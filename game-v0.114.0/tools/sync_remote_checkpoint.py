@@ -19,7 +19,7 @@ DESTINATION = Path(__file__).resolve().parents[2] / "out" / "checkpoints" / "rem
 def latest_snapshot(ssh: list[str], directory: PurePosixPath) -> tuple[int, str, int] | None:
     folder = shlex.quote(str(directory))
     command = f"if [ -d {folder} ]; then LC_ALL=C find {folder} -maxdepth 1 -type f -printf '%f %s\\n'; fi"
-    result = subprocess.run([*ssh, command], check=True, capture_output=True, text=True, encoding="utf-8")
+    result = subprocess.run([*ssh, command], check=True, capture_output=True, text=True, encoding="utf-8", timeout=45)
     eligible = []
     for line in result.stdout.splitlines():
         match = SNAPSHOT.fullmatch(line)
@@ -39,7 +39,7 @@ def pull_snapshot(ssh: list[str], source: PurePosixPath, size: int, destination:
     try:
         with os.fdopen(descriptor, "wb") as stream:
             subprocess.run([*ssh, f"cat -- {shlex.quote(str(source))}"], check=True, stdout=stream,
-                           stderr=subprocess.PIPE)
+                           stderr=subprocess.PIPE, timeout=1200)
         if pending.stat().st_size != size:
             raise OSError(f"Incomplete transfer for {source}")
         pending.replace(destination)
@@ -77,8 +77,8 @@ def main() -> int:
                 print(f"{step:,} steps: {args.host}:{name} -> {DESTINATION}", flush=True)
             elif snapshot is None and not args.watch:
                 print("No completed million-step snapshot is available.")
-        except (OSError, subprocess.CalledProcessError) as error:
-            detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else None
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = getattr(error, "stderr", None)
             if isinstance(detail, bytes):
                 detail = detail.decode(errors="replace")
             print((detail or str(error)).strip(), file=sys.stderr, flush=True)

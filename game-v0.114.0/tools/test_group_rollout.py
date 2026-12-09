@@ -13,7 +13,8 @@ from sts2env import VecEnv
 from sts2rl.entity_models import CombatModel, EntityModelConfig, ResourceModel
 from sts2rl.group_rollout import GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyConfig, MapPolicyModel
-from sts2rl.routed_rollout import EpisodeTrajectory, PolicyVersions, RolloutBatch, RolloutPolicies, RoutedRolloutCollector
+from sts2rl.routed_rollout import (EpisodeTrajectory, PolicyVersions, RolloutBatch, RolloutOptions, RolloutPolicies,
+                                    RoutedRolloutCollector)
 from sts2rl.terminal_reward import GameResult, TerminalRewardConfig, terminal_rewards
 
 
@@ -21,6 +22,13 @@ VERSIONS = PolicyVersions(1, 2, 3)
 
 
 class TerminalRewardTest(unittest.TestCase):
+    def test_act1_gate_uses_act_clear_instead_of_final_floor(self) -> None:
+        results = (GameResult(10, False), GameResult(17, False),
+                   GameResult(17, False, act1_cleared=True), GameResult(50, True))
+        gated = terminal_rewards(results, VERSIONS, config=TerminalRewardConfig(require_act1_clear=True))
+        self.assertEqual([r.rank_reward for r in gated], [-1., 0., 0., 1.])
+        self.assertEqual([r.final_reward for r in gated], [-1., -1., 0., 1.])
+
     def test_act2_win_gate_applies_after_group_ranking(self) -> None:
         results = (
             GameResult(15, False, 0), GameResult(22, False, 2),
@@ -31,6 +39,23 @@ class TerminalRewardTest(unittest.TestCase):
         self.assertEqual([r.rank_reward for r in gated], [r.rank_reward for r in original])
         self.assertEqual([r.final_reward for r in gated],
                          [-1., -1., original[2].final_reward, original[3].final_reward])
+
+    def test_act2_boss_gate_requires_act_clear(self) -> None:
+        results = (GameResult(17, False, act1_cleared=True), GameResult(33, False, 3, act1_cleared=True),
+                   GameResult(34, False, act2_cleared=True), GameResult(50, True))
+        original = terminal_rewards(results, VERSIONS)
+        gated = terminal_rewards(results, VERSIONS, config=TerminalRewardConfig(require_act2_clear=True))
+        self.assertEqual([r.final_reward for r in gated], [-1., -1., original[2].final_reward, 1.])
+
+    def test_act2_boss_hp_gate_uses_inclusive_boundary_or_clear(self) -> None:
+        outcomes = (GameResult(30, False), GameResult(33, False, act2_boss_health=(101, 400)),
+                    GameResult(33, False, act2_boss_health=(100, 400)),
+                    GameResult(34, False, act2_boss_health=(80, 321)), GameResult(45, False, act2_cleared=True),
+                    GameResult(49, True))
+        original = terminal_rewards(outcomes, VERSIONS)
+        config = TerminalRewardConfig(max_act2_boss_remaining_hp_ratio=.25)
+        gated = terminal_rewards(outcomes, VERSIONS, config=config)
+        self.assertEqual([row.final_reward for row in gated], [-1., -1., *(row.final_reward for row in original[2:])])
 
     def test_pairwise_ranking_ties_and_win_override(self) -> None:
         results = (GameResult(10, False), GameResult(4, False), GameResult(49, True),
@@ -62,6 +87,20 @@ class TerminalRewardTest(unittest.TestCase):
 
 
 class GroupRolloutTest(unittest.TestCase):
+    def test_card_skip_rate_is_drawn_once_for_each_group(self) -> None:
+        choices = (0., .1, .2, .3, .4, .5)
+        collector = GroupRolloutCollector([None], k=3, options=RolloutOptions(card_reward_pick_to_skip_choices=choices))
+        game_seeds = tuple(f"GROUP{i}" for i in range(12))
+        with patch.object(collector._collector, "collect", return_value=RolloutBatch(VERSIONS, ())) as sample:
+            with self.assertRaisesRegex(RuntimeError, "缺少真实终局"):
+                collector.collect_many(None, character="DEFECT", ascension=0, game_seeds=game_seeds, policy_seed=175)
+        rates = sample.call_args.kwargs["card_reward_skip_probabilities"]
+        self.assertEqual(len(rates), 3 * len(game_seeds))
+        self.assertTrue(set(rates).issubset(choices))
+        self.assertGreater(len(set(rates)), 1)
+        for offset in range(0, len(rates), 3):
+            self.assertEqual(rates[offset:offset+3], [rates[offset]] * 3)
+
     def test_incomplete_wave_cannot_be_ranked(self) -> None:
         incomplete = EpisodeTrajectory("stuck", (), None, "stuck")
         collector = GroupRolloutCollector([None], k=2)
@@ -101,7 +140,9 @@ class GroupRolloutTest(unittest.TestCase):
 
         initial = episodes[0].steps[0].observation
         group_results = tuple(GameResult(episode.final_observation.floor, episode.final_observation.victory,
-                                         episode.act2_combat_wins)
+                                         episode.act2_combat_wins,
+                                         act1_cleared=episode.final_observation.act >= 1 or episode.final_observation.victory,
+                                         act2_cleared=episode.final_observation.act >= 2 or episode.final_observation.victory)
                               for episode in episodes)
         for episode, result in zip(episodes, group_results):
             self.assertEqual(episode.termination, "game_over")

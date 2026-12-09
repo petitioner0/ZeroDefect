@@ -22,6 +22,7 @@ MAP_FIELDS = dict(
     state=7, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
     relic=3, counter=1, relic_hp=2, potion=0, node=4, quest=0,
 )
+EXTENDED_MAP_FIELDS = MAP_FIELDS | {"state": MAP_FIELDS["state"] + 4}
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class MapPolicyConfig:
     critic_hidden_size: int = 128
     use_gnn: bool = True
     topology_cache_size: int = 128
+    extended_observation: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,9 +123,10 @@ def _topology_segments(decisions: Sequence[MapDecision], graphs: tuple[MapTopolo
 
 
 def collate_map_observations(observations: Sequence[MapPolicyObservation], *,
-                             device: torch.device | str | None = None) -> StateTokens:
+                             device: torch.device | str | None = None,
+                             extended_observation: bool = False) -> StateTokens:
     rows = [(obs.state, *obs.inventory, *obs.nodes) for obs in observations]
-    return pack_states(rows, MAP_FIELDS, device)[0]
+    return pack_states(rows, EXTENDED_MAP_FIELDS if extended_observation else MAP_FIELDS, device)[0]
 
 
 def _collate_map_steps(decisions: Sequence[MapDecision], depth: int,
@@ -159,20 +162,24 @@ def _collate_map_steps(decisions: Sequence[MapDecision], depth: int,
 
 
 def collate_map_steps(observations: Sequence[Obs], decisions: Sequence[MapDecision], lookahead_depth: int, *,
-                      device: torch.device | str | None = None, use_gnn: bool = True) -> MapPolicyBatch:
+                      device: torch.device | str | None = None, use_gnn: bool = True,
+                      extended_observation: bool = False) -> MapPolicyBatch:
     if len(observations) != len(decisions):
         raise ValueError("地图观测和规划决策的数量必须一致")
     unique = {}
     rows = [unique.setdefault(id(obs), (len(unique), obs))[0] for obs in observations]
     steps = _collate_map_steps(decisions, lookahead_depth, device, rows, use_gnn=use_gnn)
-    return MapPolicyBatch(collate_map_observations(
-        [MapPolicyObservation.from_frame(obs) for _, obs in unique.values()], device=device),
-                          steps.state_rows, steps)
+    frames = [MapPolicyObservation.from_frame(obs, extended_observation=extended_observation)
+              for _, obs in unique.values()]
+    state = collate_map_observations(frames, device=device, extended_observation=extended_observation)
+    return MapPolicyBatch(state, steps.state_rows, steps)
 
 
 class MapEncoder(TokenEncoder):
-    def __init__(self, cfg: EntityEncoderConfig) -> None:
-        super().__init__(cfg, MAP_FIELDS)
+    def __init__(self, cfg: EntityEncoderConfig, *, extended_observation: bool) -> None:
+        super().__init__(cfg, EXTENDED_MAP_FIELDS if extended_observation else MAP_FIELDS)
+        if extended_observation:
+            self.raw_state[MAP_FIELDS["state"]] = True
 
 
 class PathTransformer(nn.Module):
@@ -225,7 +232,7 @@ class MapPolicyModel(nn.Module):
         self.state_encoder = MapEncoder(EntityEncoderConfig(
             len(vocabulary), cfg.state_hidden_size, cfg.state_layers, cfg.state_attention_heads,
             cfg.state_ffn_dimension, cfg.state_pre_layer_norm, cfg.state_dropout,
-        ))
+        ), extended_observation=cfg.extended_observation)
         self.path_transformer = PathTransformer(self.state_encoder.content_embedding, cfg)
         self.gnn = (ReverseDAGGNN.from_vocabulary(vocabulary, hidden_size=cfg.gnn_hidden_size,
                                               content_embedding=self.state_encoder.content_embedding)
@@ -353,10 +360,12 @@ class MapPolicyModel(nn.Module):
         """Reuse the unchanged entity state and topology across all choices of a complete plan."""
         device = next(self.parameters()).device
         cfg = self.config
-        frames = [MapPolicyObservation.from_frame(obs) if isinstance(obs, Obs) else obs for obs in observations]
+        frames = [MapPolicyObservation.from_frame(obs, extended_observation=cfg.extended_observation)
+                  if isinstance(obs, Obs) else obs for obs in observations]
         graphs = tuple(topologies) if topologies is not None else tuple(MapTopology.from_map(obs.map) for obs in frames)
         states = [self._planning_graph(obs, graph).initial for obs, graph in zip(frames, graphs, strict=True)]
-        _, state = self.state_encoder(collate_map_observations(frames, device=device))
+        _, state = self.state_encoder(collate_map_observations(frames, device=device,
+                                                              extended_observation=cfg.extended_observation))
         encoded = self._encode_topologies(graphs, parameter_version)
         graph_order = tuple(encoded)
         embeddings = torch.cat([encoded[graph].values for graph in graph_order]) if encoded else None

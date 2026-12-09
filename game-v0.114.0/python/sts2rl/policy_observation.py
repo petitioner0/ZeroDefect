@@ -181,6 +181,13 @@ def _path(nodes: tuple[int, ...]) -> tuple[Entity, ...]:
                  for i, content in enumerate(nodes))
 
 
+def _player_state_features(obs: Obs) -> tuple[float, int, int, int]:
+    hp, max_hp = obs.hp, obs.max_hp
+    deck = (obs.tok_ints[:, 0] == TokenKind.CARD) & (obs.tok_ints[:, 2] == Zone.DECK)
+    return (hp / max_hp if max_hp > 0 else 0.0, max(0, max_hp - hp), int(deck.sum()),
+            int((deck & (obs.tok_feats[:, 3] > 0)).sum()))
+
+
 @dataclass(frozen=True, slots=True)
 class CombatObservation:
     state: Entity
@@ -198,7 +205,8 @@ class CombatObservation:
             raise ValueError("Combat 观测需要战斗或战斗内选牌决策")
         frame = _Frame(obs)
         g = frame.global_row.values
-        state = frame.global_row.token("state", (g[9], g[6], g[7]), context=Context.PAGE + obs.decision * ROOM_TYPES)
+        state = frame.global_row.token("state", (g[9], g[6], g[7], *_player_state_features(obs)),
+                                       context=Context.PAGE + obs.decision * ROOM_TYPES)
         campaign = _campaign(frame, obs, include_act=any(row.kind == TokenKind.MAP_NODE for row in frame.rows))
         resources = [Entity("run", numbers=(g[3], g[2], g[11])), *campaign]
         battle = []
@@ -260,11 +268,8 @@ class ResourceObservation:
         frame = _Frame(obs)
         g = frame.global_row.values
         inventory = _inventory(frame)
-        deck = [item for item in inventory if item.kind == "card"]
-        hp, max_hp = obs.hp, obs.max_hp
         state = frame.global_row.token(
-            "state", (hp, max_hp, obs.gold, g[2], obs.floor, g[11], hp / max_hp if max_hp > 0 else 0.0,
-                      max(0, max_hp - hp), len(deck), sum(item.numbers[0] > 0 for item in deck)),
+            "state", (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], *_player_state_features(obs)),
             context=Context.PAGE + obs.decision * ROOM_TYPES + int(g[14]),
         )
         page, actions = _resource_page(frame, obs.decision)
@@ -361,14 +366,16 @@ class MapPolicyObservation:
     legal_nodes: tuple[NodeId, ...]
 
     @classmethod
-    def from_frame(cls, obs: Obs) -> MapPolicyObservation:
+    def from_frame(cls, obs: Obs, *, extended_observation: bool = False) -> MapPolicyObservation:
         if obs.decision != DecisionKind.MAP:
             raise ValueError("Map 观测需要地图决策")
         frame = _Frame(obs)
         g = frame.global_row.values
         public_map = obs.map
-        state = frame.global_row.token("state", (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor,
-                                                 g[11], public_map.free_travel_uses))
+        numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], public_map.free_travel_uses)
+        if extended_observation:
+            numbers += _player_state_features(obs)
+        state = frame.global_row.token("state", numbers)
         nodes = []
         for row in frame.rows:
             if row.kind != TokenKind.MAP_NODE:

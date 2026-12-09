@@ -71,6 +71,7 @@ replay_batch_size = 64
 buffer_capacity = 4096
 replay_update_ratio = 0.25
 max_sample_age = 8
+reset_interval_steps = 1_000_000
 
 [schedule]
 pause_iterations_on_alpha_change = 2

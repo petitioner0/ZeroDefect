@@ -29,6 +29,7 @@ class CombatSILConfig:
     replay_update_ratio: float = 0.25
     max_sample_age: int = 8
     enable: bool = True
+    reset_interval_steps: int = 1_000_000
 
     def __post_init__(self) -> None:
         for coefficient in (self.loss_coefficient, self.value_loss_coefficient, self.replay_update_ratio):
@@ -36,6 +37,8 @@ class CombatSILConfig:
                 raise ValueError("SIL 系数与更新比例必须为有限非负数")
         if self.replay_batch_size < 1 or self.buffer_capacity < 1 or self.max_sample_age < 0:
             raise ValueError("SIL 小批与容量必须为正数，最大样本年龄必须为非负数")
+        if type(self.reset_interval_steps) is not int or self.reset_interval_steps < 0:
+            raise ValueError("SIL 清空间隔必须为非负整数")
 
     @property
     def enabled(self) -> bool:
@@ -61,6 +64,9 @@ class CombatReplayBuffer:
 
     def __len__(self) -> int:
         return len(self._samples)
+
+    def clear(self) -> None:
+        self._samples.clear()
 
     @property
     def observation_bytes_estimate(self) -> int:
@@ -151,6 +157,7 @@ class CombatSILStats:
     previous_final_floors: dict[int, int]
     current_final_floors: dict[int, int]
     buffer_observation_bytes_estimate: int = 0
+    reset_at_training_steps: int | None = None
 
 
 def sil_losses(log_prob: Tensor, value: Tensor, historical_return: Tensor) -> tuple[Tensor, Tensor, Tensor]:

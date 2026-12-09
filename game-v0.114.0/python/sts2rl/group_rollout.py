@@ -47,7 +47,9 @@ class GroupRolloutCollector:
         seeds = policy_sampling_seeds(self.k * len(game_seeds), policy_seed)
         requests = [{"mode": "run", "character": character, "ascension": ascension,
                      "seed": seed, "game_mode": self.game_mode} for seed in game_seeds for _ in range(self.k)]
-        rollout = self._collector.collect(requests, policies, policy_seeds=seeds)
+        group_probabilities = [self._collector.options.draw_card_reward_skip_probability(seed) for seed in seeds[::self.k]]
+        rollout = self._collector.collect(requests, policies, policy_seeds=seeds,
+                                          card_reward_skip_probabilities=[p for p in group_probabilities for _ in range(self.k)])
         groups = []
         for start, seed in enumerate(game_seeds):
             group_id = uuid4().hex
@@ -59,7 +61,10 @@ class GroupRolloutCollector:
                 if episode.termination != "game_over" or final is None or not final.done or final.stuck:
                     detail = episode.error or episode.termination
                     raise RuntimeError(f"Group {group_id} 的轨迹 {episode.episode_id} 缺少真实终局：{detail}")
-                results.append(GameResult(final.floor, final.victory, episode.act2_combat_wins))
+                results.append(GameResult(final.floor, final.victory, episode.act2_combat_wins,
+                                          act1_cleared=final.act >= 1 or final.victory,
+                                          act2_cleared=final.act >= 2 or final.victory,
+                                          act2_boss_health=final.act2_boss_health_at_loss))
             if len(results) != self.k:
                 raise RuntimeError(f"Group {group_id} 缺少真实终局")
             rewards = terminal_rewards(results, policies.versions, config=self.reward_config, observed_win_rate=observed_win_rate)

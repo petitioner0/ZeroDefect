@@ -56,6 +56,30 @@ class MapPolicyTest(unittest.TestCase):
         torch.manual_seed(27)
         self.model = MapPolicyModel(VOCAB, CONFIG).eval()
 
+    def test_extended_map_state_matches_rollout_and_ppo(self) -> None:
+        obs = frame()
+        obs.header[8:10] = (30, 60)
+        cards = np.array([[TokenKind.CARD, 2, Zone.DECK, -1, 0],
+                          [TokenKind.CARD, 2, Zone.DECK, -1, 0]], dtype=np.int32)
+        features = np.zeros((2, TOK_FEATS), dtype=np.float32)
+        features[0, 3] = 1
+        obs = replace(obs, tok_ints=np.concatenate((obs.tok_ints, cards)),
+                      tok_feats=np.concatenate((obs.tok_feats, features)))
+        model = MapPolicyModel(VOCAB, replace(CONFIG, extended_observation=True)).eval()
+        batch = collate_map_steps([obs], [graph(obs).initial], 4, extended_observation=True)
+        inputs = []
+        hook = model.state_encoder.projections["state"].register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
+        try:
+            with torch.inference_mode():
+                model.plan([obs])
+                model.score(batch)
+        finally:
+            hook.remove()
+        expected = torch.tensor([[.5, 30, 2, 1]])
+        expected[:, 1:] = expected[:, 1:].log1p()
+        for values in inputs:
+            torch.testing.assert_close(values[:, -4:], expected)
+
     def test_exhaustive_lookahead_merges_prefixes_rejects_dead_ends_and_reaches_final_boss(self) -> None:
         planner = graph(frame())
         first, second = planner.initial.choices

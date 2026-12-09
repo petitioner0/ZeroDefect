@@ -2,8 +2,10 @@
 from dataclasses import replace
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 
+import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -12,11 +14,34 @@ from sts2env import ActionKind, DecisionKind, VecEnv
 from sts2rl.decision_router import ModelRole, route_decision
 from sts2rl.entity_models import CombatModel, EntityModelConfig, ResourceModel, StrategicPath
 from sts2rl.map_policy import MapPolicyConfig, MapPolicyModel
-from sts2rl.routed_rollout import PolicyVersions, RolloutPolicies, RoutedRolloutCollector, StepType, collate_ppo
+from sts2rl.policy_observation import CARD_REWARD_SKIP_ID, _IDS
+from sts2rl.routed_rollout import PolicyVersions, RolloutOptions, RolloutPolicies, RoutedRolloutCollector, StepType, collate_ppo
 from sts2rl.routed_trainer import decision_gae
 
 
 class RoutedRolloutTest(unittest.TestCase):
+    def test_card_reward_override_executes_legal_skip_with_effective_log_probability(self) -> None:
+        collector = RoutedRolloutCollector(None, RolloutOptions(card_reward_pick_to_skip_probability=.5))
+        obs = SimpleNamespace(decision=DecisionKind.CARD_REWARD, num_actions=3, cand_ints=np.array([
+            [ActionKind.PICK_CARD_REWARD, 1, -1, 0, 0],
+            [ActionKind.CARD_REWARD_ALT, -1, -1, CARD_REWARD_SKIP_ID, 0],
+            [ActionKind.CARD_REWARD_ALT, -1, -1, _IDS["ALT:REROLL"], 0],
+        ]))
+        generator = torch.Generator().manual_seed(175)
+        log_probs = torch.tensor([.7, .2, .1]).log()
+        expected = torch.tensor([.35, .55, .1]).log()
+        for _ in range(512):
+            action, log_prob = collector._sample_action(obs, log_probs, generator, .5)
+            self.assertAlmostEqual(log_prob, expected[action].item(), places=6)
+        profile = collector.profile
+        self.assertAlmostEqual(profile.card_reward_forced_skips / profile.card_reward_picks_eligible_for_skip,
+                               .5, delta=.12)
+        previous_overrides = profile.card_reward_forced_skips
+        obs.cand_ints[1, 3] = 0
+        action, log_prob = collector._sample_action(obs, torch.tensor([0., -torch.inf, -torch.inf]), generator, .5)
+        self.assertEqual((action, log_prob), (0, 0.0))
+        self.assertEqual(profile.card_reward_forced_skips, previous_overrides)
+
     def test_use_potion_only_after_entering_room(self) -> None:
         with VecEnv(2, compact=True) as env:
             first = env.envs[0]

@@ -211,6 +211,14 @@ class Obs:
         return int(self.header[16]), int(self.header[17])
 
     @property
+    def act2_boss_health_at_loss(self) -> tuple[int, int] | None:
+        """Remaining and opening maximum HP on terminal Act 2 Boss losses, when recorded."""
+        if self.format_version < 32 or not self.done or self.victory or self.act != 1:
+            return None
+        remaining, maximum = self.tok_feats[0, 17:19]
+        return (int(remaining), int(maximum)) if maximum > 0 else None
+
+    @property
     def combat(self) -> CombatObservation | None:
         from .observation import CombatObservation
         self._require_public()
