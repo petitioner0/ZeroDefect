@@ -8,7 +8,7 @@
 | --- | --- |
 | `obs.combat: CombatObservation \| None` | 回合、当前与最大能量、星、球位、箭位与可用箭数量。我方和敌方生物的 HP、MaxHP、格挡、存活、可被击中、当前阶段与复活状态。已显示的能力、意图、充能球和战斗牌区。用 `cards_in(Zone.HAND)` 等方法取某个区域的牌。 |
 | `obs.resources: ResourceObservation` | 角色 ID、HP、MaxHP、金币、进阶、永久牌组、遗物与动态计数器、药水和栏位容量。每张牌各有一条记录，同名卡的数量可以按区域计数。 |
-| `obs.map: MapObservation` | 当前幕、楼层、公开 Boss 的内容 ID、节点 DAG 和访问标记。格式 32 地图决策另带 `boss_node_id` 和 `free_travel_uses`。格式 31 地图决策提供 `path_stats`。 |
+| `obs.map: MapObservation` | 当前幕、楼层、公开 Boss 的内容 ID、节点 DAG 和访问标记。格式 32 在地图决策和先古遗物选择时提供 `boss_node_id` 和 `free_travel_uses`。格式 31 地图决策提供 `path_stats`。 |
 | `obs.actions: tuple[ActionCandidate, ...]` | 动作类型、当前帧的候选行号、来源和目标实例引用，以及非实体选项的内容 ID。格式 31 的 `MAP_MOVE` 候选另带 `path`。实际参数包括商店标价、卡包编号、占卜格坐标和工具。 |
 | `env.entity_vocabulary(): EntityVocabulary` | 使用引擎词表和别名，在诊断名称与整数 ID 之间查询。`env.vocab()` 继续返回按 ID 排列的名称列表。 |
 
@@ -17,6 +17,8 @@
 `InstanceId` 是本帧实体记录行。`obs.entity(instance_id)` 给出该行的内容 ID、区域、所属对象和附加内容 ID。同一帧的同名卡可以有不同实例引用。组批用引用取对应实体表示，词表嵌入使用内容 ID。Resource 的 Tokenizer 用卡包编号找到整包实体。
 
 执行候选时调用 `env.step(candidate.action_index)`。独立地图策略可以通过 `env.step_map_node(plan.path.next_node_id)` 提交首跳 ID。下一帧重新读取候选和实体引用。候选行号与 `Decision.Choices` 顺序一一对应。
+
+格式 32 的先古遗物事件使用头部索引 18、19、20 分别记录遗物选择标记、最终 Boss 节点 ID 和飞靴次数。`obs.ancient_relic_offer` 为真时，节点的 `selectable` 标记给出规划可用的首跳，`obs.actions` 仍由事件的实际候选组成。
 
 ## 地图完整路径
 

@@ -206,6 +206,10 @@ class Obs:
     @property
     def stuck(self) -> bool: return bool(self.header[15])
     @property
+    def ancient_relic_offer(self) -> bool:
+        return self.map_boss_node_id is not None and self.decision == DecisionKind.EVENT
+
+    @property
     def bosses(self) -> tuple[int, int]:
         """本幕 Boss 与第二个 Boss 的词表 ID（没有为 0）；战斗模式只在打 Boss 时有。"""
         return int(self.header[16]), int(self.header[17])
@@ -309,6 +313,8 @@ def parse(buf: bytes, *, compact: bool = False) -> Obs:
     boss_node_id, free_travel_uses = None, 0
     if ver >= 32 and a[1] == DecisionKind.MAP:
         boss_node_id, free_travel_uses = map(int, take(np.int32, 2, (2,)))
+    elif ver >= 32 and a[1] == DecisionKind.EVENT and a[18] == 1:
+        boss_node_id, free_travel_uses = map(int, a[19:21])
     label_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
     off += 4
     labels = json.loads(buf[off:off + label_len].decode("utf-8")) if label_len else []

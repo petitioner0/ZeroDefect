@@ -65,20 +65,24 @@ class MapPolicyTest(unittest.TestCase):
         features[0, 3] = 1
         obs = replace(obs, tok_ints=np.concatenate((obs.tok_ints, cards)),
                       tok_feats=np.concatenate((obs.tok_feats, features)))
+        preview = replace(obs, header=obs.header.copy())
+        preview.header[1] = DecisionKind.EVENT
+        observations = [obs, preview]
         model = MapPolicyModel(VOCAB, replace(CONFIG, extended_observation=True)).eval()
-        batch = collate_map_steps([obs], [graph(obs).initial], 4, extended_observation=True)
+        batch = collate_map_steps(observations, [graph(o).initial for o in observations], 4, extended_observation=True)
         inputs = []
         hook = model.state_encoder.projections["state"].register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
         try:
             with torch.inference_mode():
-                model.plan([obs])
+                model.plan(observations)
                 model.score(batch)
         finally:
             hook.remove()
-        expected = torch.tensor([[.5, 30, 2, 1]])
+        expected = torch.tensor([[.5, 30, 2, 1], [.5, 30, 2, 1]])
         expected[:, 1:] = expected[:, 1:].log1p()
         for values in inputs:
-            torch.testing.assert_close(values[:, -4:], expected)
+            torch.testing.assert_close(values[:, -5:-1], expected)
+            torch.testing.assert_close(values[:, -1], torch.tensor([0., 1.]))
 
     def test_exhaustive_lookahead_merges_prefixes_rejects_dead_ends_and_reaches_final_boss(self) -> None:
         planner = graph(frame())

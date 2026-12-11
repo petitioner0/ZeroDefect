@@ -20,7 +20,7 @@
 
 默认每轮采样 4 个不同的游戏 Seed，每个 Seed 采满 16 条完整轨迹。所有轨迹共用采样环境池，环境完成一局后继续领取下一局。每组单独计算终局排名，随后合并 64 条轨迹执行一轮 PPO 更新。`envs` 独立控制并行环境数，默认值为 4。
 
-示例配置固定游戏版本、角色和随机种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat、Resource 和 Map 的默认学习率均为 `3e-4`。示例在 A0 训练，每 5 轮用更新后发布的策略跑 20 局独立 A10 评估。评估难度、周期和局数由 `[evaluation]` 控制。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
+示例配置固定游戏版本、角色和随机种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat 和 Resource 的默认学习率为 `3e-4`，Map 为 `1e-4`。示例在 A0 训练，每 5 轮用更新后发布的策略跑 20 局独立 A10 评估。评估难度、周期和局数由 `[evaluation]` 控制。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
 
 | TOML 段 | 配置 |
 | --- | --- |

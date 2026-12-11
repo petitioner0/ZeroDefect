@@ -106,11 +106,24 @@ class RoutedRolloutTest(unittest.TestCase):
                 self.assertTrue(all(step.policy_version == versions[role] for step in records))
 
         self.assertGreater(len(run.for_model(ModelRole.MAP)), 1)
+        map_targets = decision_gae(run)[ModelRole.MAP][0].steps
+        ancient_plans = 0
         previous_plan = []
         for index, step in enumerate(run.steps):
             if step.step_type == StepType.VIRTUAL:
                 self.assertEqual((step.gamma, step.reward, step.terminated), (1.0, 0.0, False))
                 previous_plan.append(step)
+            if step.model == ModelRole.RESOURCE and step.observation.ancient_relic_offer and previous_plan:
+                self.assertIsNone(step.selected_path)
+                self.assertTrue(all(virtual.observation is step.observation for virtual in previous_plan))
+                self.assertEqual({virtual.environment_step for virtual in previous_plan}, {step.environment_step})
+                self.assertNotIn(ActionKind.MAP_MOVE, {action.kind for action in step.observation.actions})
+                selected_types = tuple(virtual.map_decision.choices[virtual.action_index].node_type
+                                       for virtual in previous_plan)
+                self.assertEqual(step.strategic_path.nodes, selected_types)
+                self.assertTrue(all(any(target is virtual for target in map_targets) for virtual in previous_plan))
+                previous_plan.clear()
+                ancient_plans += 1
             if step.selected_path is not None:
                 choice = step.selected_path
                 following = run.steps[index + 1]
@@ -131,7 +144,9 @@ class RoutedRolloutTest(unittest.TestCase):
             self.assertEqual(tuple(step for chain in cutoff_targets[role] for step in chain.steps), expected)
             if expected and cutoff_decision.model == role:
                 self.assertAlmostEqual(cutoff_targets[role][-1].returns[-1], truncated.bootstrap_value, places=5)
-        self.assertFalse(run.steps[0].strategic_path.valid_mask)
+        self.assertGreaterEqual(ancient_plans, 1)
+        self.assertTrue(run.steps[0].observation.ancient_relic_offer)
+        self.assertEqual((run.steps[0].model, run.steps[0].step_type), (ModelRole.MAP, StepType.VIRTUAL))
         self.assertTrue(all(step.model == ModelRole.COMBAT and not step.strategic_path.valid_mask for step in combat.steps))
 
         for model in models:

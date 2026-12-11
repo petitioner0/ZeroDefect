@@ -132,7 +132,7 @@ class PlanningGraph:
         frame = MapPolicyObservation.from_frame(observation) if isinstance(observation, Obs) else observation
         map_obs = frame.map
         if map_obs.boss_node_id is None:
-            raise ValueError("地图规划需要格式 32 的地图决策帧")
+            raise ValueError("地图规划需要格式 32 的最终 Boss 节点 ID")
         self.topology = topology
         self.boss = map_obs.boss_node_id
         self.rules = rules if rules is not None else PlanningRules(topology, self.boss, bool(map_obs.free_travel_uses))

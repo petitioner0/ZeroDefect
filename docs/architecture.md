@@ -104,7 +104,7 @@ next_obs = env.step_map_node(plan.path.next_node_id)
 | Resource | 战斗奖励、卡牌奖励、卡包、战斗外选牌、商店、篝火、宝箱、事件和事件小游戏。房间里的战斗外药水使用和丢弃随这些决策处理。 |
 | Map | 当前幕的完整 Current-to-Boss 路径。采样器通过 `map_moves_only` 让地图帧只提供移动候选，进入房间后再处理药水。 |
 
-采样器只向引擎发出一次 `step_map_node`。引擎确认实际进入首跳后，Combat 和 Resource 读取完整类型序列，当前房间相对位置为 0。开局尚未选路、独立战斗、换幕或实际位置与计划不符时，路径输入为空。到达新地图决策后用最新观测重新规划。
+在先古遗物选项出现时，Map 先从当前幕生成一条到最终 Boss 的路线，并将完整节点类型序列交给 Resource 选遗物。该次规划不发送移动指令，规划中的选择与其他 Map 虚拟步一起计算 GAE 和 PPO。到达正式地图决策后，Map 用更新后的观测重新规划，采样器提交一次 `step_map_node`。引擎确认实际进入首跳后，Combat 和 Resource 读取路线，当前房间相对位置为 0。独立战斗或实际位置与计划不符时，路径输入为空。
 
 同一条轨迹按决策顺序记录虚拟选择、首跳执行和房间动作。规划中的选择复用同一份真实观测及 `Obs.steps`。每步保留角色、策略版本、采样前价值、动作行、行为对数概率、合法掩码、奖励、折扣、GAE lambda 和终止标记。真实环境步还根据观测中的战斗进行状态、累计战斗胜场和真实终止状态记录战斗结束。地图虚拟步保存规划前缀和兼容节点集合，PPO 从这些数据重建局部路径。到达采样步数上限时，采样器记录下一真实决策的 Critic 价值。
 
@@ -163,7 +163,7 @@ PPO 使用每个虚拟选择自己的 PPO ratio、Advantage 和 Value Target。�
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --iterations 10 --output out/routed/latest.pt
 ```
 
-命令行通过 `--config` 读取统一的实验 TOML。默认 `gamma_env=1.0`、`lambda_env=0.99`、`learning_rate=3e-4`、`clip=0.2`、`epochs=2`、`value_loss_coefficient=0.5`、`entropy_coefficient=0.01`、`target_kl=0.02`。Map 的默认小批为 8，Combat 和 Resource 为 128。若配置 `reward.binary_win_rate_threshold`，命令行按上一轮的真实终局胜率应用 Rank-to-Win 的切换规则。 [配置与恢复说明](routed-experiments.md)
+命令行通过 `--config` 读取统一的实验 TOML。默认 `gamma_env=1.0`、`lambda_env=0.99`、`clip=0.2`、`epochs=2`、`value_loss_coefficient=0.5`、`entropy_coefficient=0.01`、`target_kl=0.02`。Combat 和 Resource 的默认学习率为 `3e-4`、小批为 128，Map 的默认学习率为 `1e-4`、小批为 8。若配置 `reward.binary_win_rate_threshold`，命令行按上一轮的真实终局胜率应用 Rank-to-Win 的切换规则。 [配置与恢复说明](routed-experiments.md)
 
 ## Combat Self-Imitation Learning
 

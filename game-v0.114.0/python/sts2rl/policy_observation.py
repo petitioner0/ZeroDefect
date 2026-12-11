@@ -367,15 +367,15 @@ class MapPolicyObservation:
 
     @classmethod
     def from_frame(cls, obs: Obs, *, extended_observation: bool = False) -> MapPolicyObservation:
-        if obs.decision != DecisionKind.MAP:
-            raise ValueError("Map 观测需要地图决策")
+        if obs.decision != DecisionKind.MAP and not obs.ancient_relic_offer:
+            raise ValueError("Map 观测需要地图决策或先古遗物选择")
         frame = _Frame(obs)
         g = frame.global_row.values
         public_map = obs.map
         numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], public_map.free_travel_uses)
         if extended_observation:
             numbers += _player_state_features(obs)
-        state = frame.global_row.token("state", numbers)
+        state = frame.global_row.token("state", (*numbers, int(obs.ancient_relic_offer)))
         nodes = []
         for row in frame.rows:
             if row.kind != TokenKind.MAP_NODE:
@@ -385,6 +385,9 @@ class MapPolicyObservation:
             if row.aux:
                 nodes.append(row.attachment("quest", row.aux))
             nodes.extend(child.token("quest") for child in frame.by_owner.get(row.ref, ()))
-        node_ids = {n.entity.instance_id: n.node_id for n in public_map.nodes}
-        legal = tuple(node_ids[a.source] for a in frame.actions if a.kind == ActionKind.MAP_MOVE)
+        if obs.ancient_relic_offer:
+            legal = tuple(n.node_id for n in public_map.nodes if n.selectable)
+        else:
+            node_ids = {n.entity.instance_id: n.node_id for n in public_map.nodes}
+            legal = tuple(node_ids[a.source] for a in frame.actions if a.kind == ActionKind.MAP_MOVE)
         return cls(state, (*_campaign(frame, obs), *_inventory(frame)), tuple(nodes), public_map, legal)

@@ -40,7 +40,7 @@ class PPOConfig:
 class RoutedPPOConfig:
     combat: PPOConfig = PPOConfig()
     resource: PPOConfig = PPOConfig()
-    map: PPOConfig = PPOConfig(minibatch_size=8)
+    map: PPOConfig = PPOConfig(learning_rate=1e-4, minibatch_size=8)
     sil: CombatSILConfig = CombatSILConfig()
     gamma_plan: float = 1.0
     lambda_plan: float = 1.0
@@ -120,7 +120,7 @@ def decision_gae(episode: EpisodeTrajectory) -> dict[ModelRole, list[DecisionGAE
     elif (episode.termination == "step_limit" and episode.bootstrap_value is not None
           and episode.final_observation is not None):
         boot = episode.bootstrap_value
-        cutoff_role = route_decision(episode.final_observation)
+        cutoff_role = episode.bootstrap_role or route_decision(episode.final_observation)
     else:
         raise ValueError(f"轨迹 {episode.episode_id} 缺少真实终局或截断自举价值")
 
@@ -481,7 +481,14 @@ class RoutedPPOTrainer:
             if saved_config != asdict(model.config):
                 raise ValueError(f"{role} 检查点的模型配置不一致")
             model.load_state_dict(state["models"][role.value])
-            self._optimizers[role].load_state_dict(state["optimizers"][role.value])
+            optimizer = self._optimizers[role]
+            optimizer.load_state_dict(state["optimizers"][role.value])
+            if isinstance(model, MapPolicyModel):
+                encoder = model.state_encoder
+                moments = optimizer.state.get(encoder.projections["state"].weight, {})
+                for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    if name in moments:
+                        moments[name] = encoder.expand_preplan_column(moments[name])
             self._rngs[role].bit_generator.state = state["rng"][role.value]
             self._optimizer_steps[role] = state["optimizer_steps"][role.value]
         self._completed_iterations = state["training_step"]

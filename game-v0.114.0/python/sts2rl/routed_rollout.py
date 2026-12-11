@@ -136,6 +136,7 @@ class EpisodeTrajectory:
     bootstrap_value: float | None = None
     act2_combat_wins: int = 0
     card_reward_pick_to_skip_probability: float = 0.0
+    bootstrap_role: ModelRole | None = None
 
     def for_model(self, model: ModelRole) -> tuple[RolloutStep, ...]:
         return tuple(step for step in self.steps if step.model == model)
@@ -226,6 +227,7 @@ class _Episode:
     steps: list[RolloutStep] = field(default_factory=list)
     counts: dict[ModelRole, int] = field(default_factory=lambda: defaultdict(int))
     path: _ActivePath | None = None
+    ancient_path: PathContext | None = None
     observation: Obs | None = None
     pending: RolloutStep | None = None
     environment_steps: int = 0
@@ -234,6 +236,15 @@ class _Episode:
     def record(self, step: RolloutStep) -> None:
         self.steps.append(step)
         self.counts[step.model] += 1
+
+    @property
+    def path_context(self) -> PathContext:
+        return self.ancient_path or (self.path.context if self.path else EMPTY_PATH)
+
+    def inference_role(self, obs: Obs) -> ModelRole | None:
+        if obs.ancient_relic_offer and self.ancient_path is None:
+            return ModelRole.MAP
+        return route_decision(obs)
 
     def receive(self, obs: Obs) -> None:
         step = self.pending
@@ -253,12 +264,14 @@ class _Episode:
             self.pending = None
         if self.path is not None and not self.path.matches(obs):
             self.path = None
+        if not obs.ancient_relic_offer or (self.observation is not None and self.observation.act != obs.act):
+            self.ancient_path = None
         self.observation = obs
 
     def finish(self, termination: str, error: str | None = None, *,
-               bootstrap_value: float | None = None) -> EpisodeTrajectory:
+               bootstrap_value: float | None = None, bootstrap_role: ModelRole | None = None) -> EpisodeTrajectory:
         return EpisodeTrajectory(self.episode_id, tuple(self.steps), self.observation, termination, error,
-                                 bootstrap_value=bootstrap_value, act2_combat_wins=self.act2_combat_wins,
+                                 bootstrap_value=bootstrap_value, bootstrap_role=bootstrap_role, act2_combat_wins=self.act2_combat_wins,
                                  card_reward_pick_to_skip_probability=self.card_reward_pick_to_skip_probability)
 
 
@@ -307,8 +320,7 @@ class RoutedRolloutCollector:
             self._topologies.popitem(last=False)
         return graph
 
-    def _bootstrap(self, obs: Obs, episode: _Episode, policies: RolloutPolicies) -> float:
-        role = route_decision(obs)
+    def _bootstrap(self, obs: Obs, episode: _Episode, policies: RolloutPolicies, role: ModelRole) -> float:
         model = policies._models[role]
         device = next(model.parameters()).device
         with network_precision(device, self.options.bf16):
@@ -320,8 +332,7 @@ class RoutedRolloutCollector:
                                           extended_observation=cfg.extended_observation)
                 _, value = model.score(batch, parameter_version=policies.versions[role])
             else:
-                context = episode.path.context if episode.path else EMPTY_PATH
-                paths = [context.nodes] if model.config.strategic_path_conditioning else None
+                paths = [episode.path_context.nodes] if model.config.strategic_path_conditioning else None
                 _, value = model.score(collate_entity_observations([obs], paths=paths, device=device))
         return value.item()
 
@@ -391,7 +402,9 @@ class RoutedRolloutCollector:
             reset_slot(slot)
         profile.live_slots_peak = len(active)
         while self.env.pending:
-            ready: dict[ModelRole, list[tuple[int, Obs]]] = defaultdict(list)
+            # Map can hand an ancient offer to Resource within the same inference round.
+            ready: dict[ModelRole, list[tuple[int, Obs]]] = {role: [] for role in
+                                                           (ModelRole.MAP, ModelRole.RESOURCE, ModelRole.COMBAT)}
             waiting = perf_counter()
             responses = self.env.recv_ready()
             if self.options.infer_wait_ms and len(responses) < self.options.max_inference_batch:
@@ -418,14 +431,19 @@ class RoutedRolloutCollector:
                 elif response.stuck:
                     finished[index] = episode.finish("stuck")
                 elif max_steps is not None and episode.environment_steps >= max_steps:
-                    finished[index] = episode.finish("step_limit", bootstrap_value=self._bootstrap(response, episode, policies))
+                    role = episode.inference_role(response)
+                    finished[index] = episode.finish("step_limit",
+                                                     bootstrap_value=self._bootstrap(response, episode, policies, role),
+                                                     bootstrap_role=role)
                 else:
-                    ready[route_decision(response)].append((slot, response))
+                    ready[episode.inference_role(response)].append((slot, response))
                     continue
                 del active[slot]
                 reset_slot(slot)
 
             for role, frames in ready.items():
+                if not frames:
+                    continue
                 cap = self.options.max_inference_batch
                 if len(frames) > cap:
                     frames.sort(key=lambda pair: (pair[1].num_actions, len(pair[1].tok_ints)))
@@ -436,7 +454,6 @@ class RoutedRolloutCollector:
                 for start in range(0, len(frames), cap):
                     slots, observations = zip(*frames[start:start + cap])
                     episodes = [active[slot][1] for slot in slots]
-                    contexts = tuple(episode.path.context if episode.path else EMPTY_PATH for episode in episodes)
                     key = role.value
                     profile.batch_rows[key] = profile.batch_rows.get(key, 0) + len(slots)
                     profile.batch_counts[key] = profile.batch_counts.get(key, 0) + 1
@@ -460,6 +477,10 @@ class RoutedRolloutCollector:
                                     obs.steps, episode.counts[role], version, map_decision=selection.decision,
                                     step_type=StepType.VIRTUAL, gamma=1.0, gae_lambda=policies.lambda_plan,
                                 ))
+                            if obs.ancient_relic_offer:
+                                episode.ancient_path = context
+                                ready[ModelRole.RESOURCE].append((slot, obs))
+                                continue
                             episode.pending = RolloutStep(
                                 obs, context, b"\x01", 0, 0.0, plan.execution.value, role,
                                 episode.episode_id, obs.steps, episode.counts[role], version,
@@ -469,6 +490,7 @@ class RoutedRolloutCollector:
                         profile.sampling_seconds += perf_counter() - began
                         continue
 
+                    contexts = [episode.path_context for episode in episodes]
                     paths = [context.nodes for context in contexts] if model.config.strategic_path_conditioning else None
                     batch = collate_entity_observations(observations, paths=paths, device=device)
                     profile.collate_seconds += perf_counter() - began

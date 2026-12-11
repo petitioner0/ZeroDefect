@@ -49,12 +49,30 @@ public sealed partial class Observation
         if (combat != null) EncodeCombat(player, combat);
         else EncodeCreature(player.Creature, player);
 
-        if (!run.CombatOnly && state.Map != null) EncodeMap(state, d);
+        var currentEvent = d.Kind == DecisionKind.Event ? RunManager.Instance.EventSynchronizer.GetLocalEvent() : null;
+        bool ancientRelicOffer = UsesPolicyFields && currentEvent is AncientEventModel
+            && d.Choices.Any(c => c.Kind == ActionKind.EventOption && c.A is EventOption { IsProceed: false, Relic: not null });
+        if (!run.CombatOnly && state.Map is { } map)
+        {
+            EncodeMap(state, d, ancientRelicOffer);
+            if (UsesPolicyFields && (d.Kind == DecisionKind.Map || ancientRelicOffer))
+            {
+                int bossNodeId = MapPaths.NodeId(map.SecondBossMapPoint ?? map.BossMapPoint);
+                int freeUses = MapPaths.FreeTravelUses(state);
+                if (ancientRelicOffer)
+                {
+                    Header[18] = 1;
+                    Header[19] = bossNodeId;
+                    Header[20] = freeUses;
+                }
+                else _mapTravel = (bossNodeId, freeUses);
+            }
+        }
         if (d.Kind == DecisionKind.CardSelect && run.Selecting is { } selection)
             EncodeSelection(selection, run.SelectedIndices, d);
         if (d.Kind == DecisionKind.Minigame && FakeScreens.CrystalSphere is { } sphere)
             EncodeSphere(sphere);
-        if (d.Kind == DecisionKind.Event && RunManager.Instance.EventSynchronizer.GetLocalEvent() is { } currentEvent)
+        if (currentEvent != null)
             foreach (var option in currentEvent.CurrentOptions.Where(o => o.IsLocked)) PublicRef(option);
         foreach (var (obj, zone, price) in d.Shown) PublicRef(obj, zone, price);
         foreach (var (obj, price) in d.Locked) PublicRef(obj, Zone.Offer, price);
@@ -75,10 +93,6 @@ public sealed partial class Observation
 
         Header[0] = FormatOverride ?? FormatVersion; Header[1] = (int)d.Kind; Header[2] = NumTokens; Header[3] = NumCands;
         _mapPlan = d.MapPlan;
-        if (Header[0] >= FormatVersion && d.Kind == DecisionKind.Map && state.Map is { } map)
-        {
-            _mapTravel = (MapPaths.NodeId(map.SecondBossMapPoint ?? map.BossMapPoint), MapPaths.FreeTravelUses(state));
-        }
         Header[4] = d.Kind == DecisionKind.GameOver ? 1 : 0; Header[5] = run.IsVictory ? 1 : 0;
         Header[6] = state.CurrentActIndex; Header[7] = state.TotalFloor;
         Header[8] = player.Creature.CurrentHp; Header[9] = player.Creature.MaxHp; Header[10] = player.Gold;
@@ -294,16 +308,18 @@ public sealed partial class Observation
         return Emit(potion, TokenKind.Potion, Vocab.Id(potion), zone, -1, 0);
     }
 
-    void EncodeMap(RunState state, Decision d)
+    void EncodeMap(RunState state, Decision d, bool ancientRelicOffer)
     {
         var map = state.Map;
         var visited = state.VisitedMapCoords.ToHashSet();
-        var legal = d.Choices.Where(c => c.Kind == ActionKind.MapMove).Select(c => c.A).ToHashSet();
+        var selectable = (ancientRelicOffer
+            ? RunSessionMap.Travelable(state)
+            : d.Choices.Where(c => c.Kind == ActionKind.MapMove).Select(c => c.A).OfType<MapPoint>()).ToHashSet();
         foreach (var point in MapPaths.Points(map))
         {
             Begin();
             _f[0] = point.coord.row; _f[1] = point.coord.col; _f[2] = visited.Contains(point.coord) ? 1 : 0;
-            _f[3] = legal.Contains(point) ? 1 : 0; _f[4] = state.CurrentMapCoord == point.coord ? 1 : 0;
+            _f[3] = selectable.Contains(point) ? 1 : 0; _f[4] = state.CurrentMapCoord == point.coord ? 1 : 0;
             var children = (FormatOverride ?? FormatVersion) >= MapPathFormat ? MapPaths.Children(map, point) : point.Children;
             var ordered = children.OrderBy(p => p.coord.row).ThenBy(p => p.coord.col).ToArray();
             _f[5] = ordered.Length;

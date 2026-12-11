@@ -63,11 +63,11 @@ Resource 的玩家状态直接取自持久资源字段。牌组记录逐实例�
 
 | 字段和基数 | 内容 ID、Context 与动态字段 | 来源 |
 | --- | --- | --- |
-| `map_state` × 1 | 角色 ID，数值 `[hp, max_hp, gold, ascension, floor, potion_capacity, free_travel_uses]`，`k=7`。`extended_observation=true` 时追加 `hp_ratio`、`missing_hp`、`deck_size`、`upgraded_card_count`，`k=11`。血量比例保留原值，后三项做 `log1p`，牌组计数取永久牌组。本 Token 作状态读出。当前幕和已公开的 Boss 用内容 Token。 | `Global`、Boss 头字段、路径区段 |
+| `map_state` × 1 | 角色 ID，基础数值为 `[hp, max_hp, gold, ascension, floor, potion_capacity, free_travel_uses]`。`extended_observation=true` 时加入 `hp_ratio`、`missing_hp`、`deck_size`、`upgraded_card_count`。最后一列为 `is_preplan`，先古遗物前为 1，正式选路为 0。总列数为 8 或 12。血量比例和预规划标记保留原值，缺失血量和牌组计数做 `log1p`。本 Token 作状态读出。当前幕和已公开的 Boss 用内容 Token。 | `Global`、Boss 头字段、地图规划元数据 |
 | `deck[]`、`relics[]`、`potions[]` | 每张永久牌的 ID、升级及当前持久附属状态，每件遗物的 ID、跨房间计数和状态，每瓶药水的 ID。数值字段同 Resource 对应持有资源行，由 Map 自己的投影编码。 | 永久资源行 |
 | `dag.nodes[]` | `node_id` 用于建图，`node_type_id` 用于 Embedding，`layer` 用于逆序 GNN。节点状态 Token 包含 `[layer, visited, selectable, current]`，`k=4`，公开任务 ID 关联节点。开局无当前节点时所有 `current` 均为假。 | `EncodeMap` |
 | `dag.edges[]` | 永久后继边，包括强制 Boss 连线。飞靴额外边由规划器结合公开的剩余次数计算。 | `MapPaths.Children` |
-| 合法首跳、最终 Boss 节点 ID 和飞靴次数 | 每个 `MAP_MOVE` 行引用一个真实下一节点。当前幕的最终 Boss 和飞靴次数随地图决策帧传输。 | 格式 32 的候选行及地图区段 |
+| 合法首跳、最终 Boss 节点 ID 和飞靴次数 | 正式选路使用 `MAP_MOVE` 行。先古遗物前使用标为 `selectable` 的地图节点。两种规划都读取当前幕的最终 Boss 和飞靴次数。 | 格式 32 的候选行、地图区段及先古遗物头字段 |
 
 Map 的完整动作由首跳真实 ID 和完整节点类型序列组成。每一步沿合法连线更新与前缀兼容的节点集合，双 Boss 路径保留两站。局部前瞻序列按候选归组，用节点类型和相对位置编码，归组后平均池化。第一次选择使用各首跳的 GNN 向量，后续类型候选使用兼容真实节点向量的均值。GNN 依据永久拓扑编码，训练时有梯度，采样缓存按参数版本失效。
 
@@ -75,7 +75,7 @@ Map 的完整动作由首跳真实 ID 和完整节点类型序列组成。每一
 
 一次地图采样得到按时间顺序记录的虚拟选择，以及下一真实节点和完整路径。采样器执行 `step_map_node(next_node_id)` 后，以引擎返回的幕和当前位置确认生效。Combat 和 Resource 将选中的完整类型序列作为各自状态序列的一部分。例如选中 `[普通战斗, 商店, 精英, Boss]` 并进入普通战斗后，四个 Token 的相对距离为 `[0, 1, 2, 3]`。离开战斗后，在该房间处理奖励时仍使用同一条路径。进入最终 Boss 房间时可以只有距离 0 的 Boss Token。
 
-下次 Map 决策重新抽样。开局尚未选路、独立战斗、当前幕变化或真实首跳与计划不匹配时，路径序列为空。真实节点 ID 保留在采样器的计划记录中，用于确认当前位置与重建交接。Combat 和 Resource Encoder 接收节点类型和相对距离，完整路径的节点与游戏实体同层双向 Attention。各模型的位置 Embedding 覆盖引擎配置允许的最大完整路径长度。
+先古遗物前的预规划直接把选中的节点类型序列交给 Resource，随后在正式地图决策用更新后的观测重新抽样。独立战斗或真实首跳与计划不匹配时，路径序列为空。真实节点 ID 保留在正式选路的计划记录中，用于确认当前位置与重建交接。Combat 和 Resource Encoder 接收节点类型和相对距离，完整路径的节点与游戏实体同层双向 Attention。各模型的位置 Embedding 覆盖引擎配置允许的最大完整路径长度。
 
 ## Tensor Shape 与 Mask
 

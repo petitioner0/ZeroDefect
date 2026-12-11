@@ -19,7 +19,7 @@ from .policy_tokens import EntityEncoderConfig, StateTokens, StrategicPath, Toke
 
 
 MAP_FIELDS = dict(
-    state=7, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
+    state=8, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
     relic=3, counter=1, relic_hp=2, potion=0, node=4, quest=0,
 )
 EXTENDED_MAP_FIELDS = MAP_FIELDS | {"state": MAP_FIELDS["state"] + 4}
@@ -178,8 +178,21 @@ def collate_map_steps(observations: Sequence[Obs], decisions: Sequence[MapDecisi
 class MapEncoder(TokenEncoder):
     def __init__(self, cfg: EntityEncoderConfig, *, extended_observation: bool) -> None:
         super().__init__(cfg, EXTENDED_MAP_FIELDS if extended_observation else MAP_FIELDS)
+        self.raw_state[-1] = True  # is_preplan
         if extended_observation:
-            self.raw_state[MAP_FIELDS["state"]] = True
+            self.raw_state[MAP_FIELDS["state"] - 1] = True  # hp_ratio
+
+    def expand_preplan_column(self, values: Tensor) -> Tensor:
+        rows, cols = self.projections["state"].weight.shape
+        if values.shape == (rows, cols - 1):
+            return torch.nn.functional.pad(values, (0, 1))
+        return values
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        key = prefix + "projections.state.weight"
+        if key in state_dict:
+            state_dict[key] = self.expand_preplan_column(state_dict[key])
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
 
 class PathTransformer(nn.Module):
