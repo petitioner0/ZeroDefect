@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from math import ceil, isfinite
 
 from .decision_router import ModelRole
-from .routed_trainer import PPOStats, RoutedPPOTrainer
+from .routed_trainer import PPO_ROLES, PPOStats, RoutedPPOTrainer
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,6 @@ class PlateauConfig:
 class ScheduleConfig:
     combat: PlateauConfig = PlateauConfig()
     resource: PlateauConfig = PlateauConfig()
-    map: PlateauConfig = PlateauConfig()
     pause_iterations_on_alpha_change: int = 2
     max_groups_per_iteration: int = 16
     paused: bool = False
@@ -46,7 +45,7 @@ class ScheduleConfig:
     def from_dict(cls, raw: dict) -> ScheduleConfig:
         fields = dict(raw)
         defaults = fields.pop("defaults", {})
-        models = {role.value: PlateauConfig(**(defaults | fields.pop(role.value, {}))) for role in ModelRole}
+        models = {role.value: PlateauConfig(**(defaults | fields.pop(role.value, {}))) for role in PPO_ROLES}
         return cls(**fields, **models)
 
 
@@ -61,13 +60,15 @@ class PlateauSchedule:
     def __init__(self, config: ScheduleConfig, groups_per_iteration: int) -> None:
         self.config = config
         self.groups_per_iteration = groups_per_iteration
-        self.states = {role: PlateauState() for role in ModelRole}
+        self.states = {role: PlateauState() for role in PPO_ROLES}
         self.last_alpha: float | None = None
         self.pause_remaining = 0
         self.paused = config.paused
 
     def set_manual_rate(self, trainer: RoutedPPOTrainer, role: ModelRole, rate: float) -> None:
         trainer.set_learning_rate(role, rate)
+        if role == ModelRole.MAP:
+            return
         state = self.states[role]
         state.best, state.bad_rounds = None, 0
 
@@ -83,7 +84,7 @@ class PlateauSchedule:
 
         changes = {}
         growth = 1.0
-        for role in ModelRole:
+        for role in PPO_ROLES:
             cfg = getattr(self.config, role.value)
             report = stats[role]
             value = getattr(report, cfg.metric)
@@ -115,7 +116,7 @@ class PlateauSchedule:
                 "pause_remaining": self.pause_remaining, "paused": self.paused}
 
     def load_state_dict(self, state: dict) -> None:
-        self.states = {role: PlateauState(**state["states"][role.value]) for role in ModelRole}
+        self.states = {role: PlateauState(**state["states"][role.value]) for role in PPO_ROLES}
         self.groups_per_iteration = state["groups_per_iteration"]
         self.last_alpha = state["last_alpha"]
         self.pause_remaining = state["pause_remaining"]

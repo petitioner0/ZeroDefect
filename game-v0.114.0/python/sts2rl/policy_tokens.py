@@ -138,7 +138,8 @@ class TokenEncoder(nn.Module):
         kind = self.type_embedding.weight[self.types["path"]]
         return self.content_embedding(content) + kind + self.context_embedding(ctx) + self.path_positions(distances)
 
-    def forward(self, batch: StateTokens, path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
+    def forward(self, batch: StateTokens, path: StrategicPath | None = None, *,
+                extra_rows: tuple[Tensor, Tensor] | None = None) -> tuple[Tensor, Tensor]:
         tokens = (self.content_embedding(batch.content_ids) + self.type_embedding(batch.type_ids)
                   + self.context_embedding(batch.context_ids))
         size, width, depth = tokens.shape
@@ -146,6 +147,9 @@ class TokenEncoder(nn.Module):
         for name, (indices, numbers) in batch.numbers.items():
             scaled = torch.where(getattr(self, f"raw_{name}"), numbers, numbers.sign() * numbers.abs().log1p())
             updates.index_add_(0, indices, self.projections[name](scaled).to(tokens.dtype))
+        if extra_rows is not None:
+            indices, vectors = extra_rows
+            updates.index_add_(0, indices, vectors.to(tokens.dtype))
         if batch.path_length:
             if batch.path_length > self.path_positions.num_embeddings:
                 raise ValueError(f"完整路径超出战略路径上限 {self.path_positions.num_embeddings}")

@@ -19,10 +19,12 @@ transformer_layers = 6
 state_hidden_size = 128
 state_layers = 2
 path_hidden_size = 128
-path_layers = 4
+path_layers = 2
 path_batch_size = 512
-lookahead_depth = 4
-use_gnn = true
+search_budget = 64
+search_batch_size = 16
+exploration = 1.0
+objective = "current_act"
 topology_cache_size = 128
 
 [rollout]
@@ -34,10 +36,6 @@ max_inference_batch = 64
 compact_observations = true
 
 [ppo]
-gamma_plan = 1.0
-lambda_plan = 1.0
-virtual_policy_loss_weight = 1.0
-virtual_value_loss_weight = 1.0
 environment_policy_loss_weight = 1.0
 environment_value_loss_weight = 1.0
 
@@ -57,9 +55,15 @@ minibatch_size = 128
 [ppo.resource]
 minibatch_size = 128
 
-[ppo.map]
+[map_training]
 learning_rate = 0.0001
-minibatch_size = 8
+batch_size = 64
+offline_after_snapshot = true
+offline_episodes = 5000
+offline_epochs = 1
+max_grad_norm = 1.0
+move_discount = 1.0
+frozen = false
 
 [reward]
 alpha = 0.0
@@ -93,7 +97,7 @@ bf16 = false
 seed = 175
 
 [evaluation]
-every_iterations = 5
+every_iterations = 0
 episodes = 20
 seed = 24113
 ascension = 10

@@ -24,8 +24,7 @@ class Context(IntEnum):
     REVEALED_ITEM = 30
     FACING_LEFT = 31
     FACING_RIGHT = 32
-    PATH_PREFIX = 33
-    PATH_LOOKAHEAD = 34
+    # 33 and 34 are retired. Keep all other context IDs stable for the PPO models.
     MAP_GRAPH = 35
     SELECTABLE = 36  # Base for one variant per Zone.
     PAGE = 56       # Base for one variant per DecisionKind and RoomType.
@@ -366,16 +365,15 @@ class MapPolicyObservation:
     legal_nodes: tuple[NodeId, ...]
 
     @classmethod
-    def from_frame(cls, obs: Obs, *, extended_observation: bool = False) -> MapPolicyObservation:
+    def from_frame(cls, obs: Obs) -> MapPolicyObservation:
         if obs.decision != DecisionKind.MAP and not obs.ancient_relic_offer:
             raise ValueError("Map 观测需要地图决策或先古遗物选择")
         frame = _Frame(obs)
         g = frame.global_row.values
         public_map = obs.map
-        numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], public_map.free_travel_uses)
-        if extended_observation:
-            numbers += _player_state_features(obs)
-        state = frame.global_row.token("state", (*numbers, int(obs.ancient_relic_offer)))
+        numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], public_map.free_travel_uses,
+                   *_player_state_features(obs), int(obs.ancient_relic_offer), public_map.act)
+        state = frame.global_row.token("state", numbers)
         nodes = []
         for row in frame.rows:
             if row.kind != TokenKind.MAP_NODE:

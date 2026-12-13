@@ -23,10 +23,9 @@ def summary(values):
 
 
 def report(label, records):
-    lengths, candidates, local_paths, elapsed = zip(*records)
-    print(f"{label}: frames={len(records)}, virtual_steps={sum(lengths)}, "
-          f"peak_choices_per_frame_min/p50/p95/max={summary(candidates)}, "
-          f"peak_local_paths_per_frame_min/p50/p95/max={summary(local_paths)}, "
+    lengths, paths, elapsed = zip(*records)
+    print(f"{label}: frames={len(records)}, evaluated_paths={sum(paths)}, "
+          f"paths_per_frame_min/p50/p95/max={summary(paths)}, "
           f"plan_length_min/p50/p95/max={summary(lengths)}, "
           f"plan_ms_min/p50/p95/max={summary(elapsed)}, mean_ms={np.mean(elapsed):.3f}", flush=True)
 
@@ -35,16 +34,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-per-act", type=int, default=2)
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--lookahead-depth", type=int, default=4)
+    parser.add_argument("--search-budget", type=int, default=64)
     parser.add_argument("--winged-boots", action="store_true")
     args = parser.parse_args()
-    if min(args.runs_per_act, args.threads, args.lookahead_depth) < 1:
-        parser.error("局数、线程数和前瞻深度必须为正数")
+    if min(args.runs_per_act, args.threads, args.search_budget) < 1:
+        parser.error("局数、线程数和搜索预算必须为正数")
     torch.manual_seed(17)
     torch.set_num_threads(args.threads)
 
     with VecEnv(1) as env:
-        model = MapPolicyModel(env.envs[0].entity_vocabulary(), MapPolicyConfig(lookahead_depth=args.lookahead_depth)).eval()
+        model = MapPolicyModel(env.envs[0].entity_vocabulary(), MapPolicyConfig(search_budget=args.search_budget)).eval()
         print(f"torch={torch.__version__}, threads={torch.get_num_threads()}, "
               f"params={sum(p.numel() for p in model.parameters())}", flush=True)
         for name, module in model.named_children():
@@ -62,10 +61,7 @@ def main():
             start = perf_counter()
             plan, = model.plan([obs], parameter_version=0)
             elapsed = (perf_counter() - start) * 1000
-            decisions = [selection.decision for selection in plan.selections]
-            records.append((len(decisions), max(len(d.choices) for d in decisions),
-                            max(sum(len(d.graph.lookahead(c, args.lookahead_depth)) for c in d.choices)
-                                for d in decisions), elapsed))
+            records.append((len(plan.path.node_ids), plan.evaluated, elapsed))
             return plan.path.next_node_id
 
         for ascension in (0, 10):

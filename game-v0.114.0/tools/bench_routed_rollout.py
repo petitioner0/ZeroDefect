@@ -42,7 +42,7 @@ def main() -> None:
             entity = EntityModelConfig(len(vocab), 16, 1, 4, 32, True, 0., 16, 16, 32)
             mapping = MapPolicyConfig(state_hidden_size=16, state_layers=1, state_ffn_dimension=32,
                                       path_hidden_size=16, path_layers=1, path_ffn_dimension=32,
-                                      gnn_hidden_size=8, policy_hidden_size=16, critic_hidden_size=16)
+                                      gnn_hidden_size=8, search_budget=8, search_batch_size=4)
             policies = RolloutPolicies(CombatModel(entity), ResourceModel(entity), MapPolicyModel(vocab, mapping),
                                        PolicyVersions(0, 0, 0), device=args.device)
             for wait in args.wait_ms:

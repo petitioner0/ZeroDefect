@@ -113,6 +113,7 @@ class ReverseDAGGNN(nn.Module):
                                     if content_embedding is None else content_embedding)
         self.type_projection = (nn.Identity() if content_embedding is None else
                                 nn.Linear(content_embedding.embedding_dim, hidden_size))
+        self.geometry = nn.Linear(3, hidden_size, bias=False)
         self.update = nn.Linear(2 * hidden_size, hidden_size)
 
     @classmethod
@@ -122,23 +123,56 @@ class ReverseDAGGNN(nn.Module):
                    content_embedding=content_embedding)
 
     def forward(self, topology: MapTopology) -> TopologyEmbeddings:
-        """Recompute from the raw graph with autograd for training."""
-        types = [self._type_rows[node.node_type_id] for node in topology.nodes]
-        own_types = self.type_projection(
-            self.node_type_embedding(self.node_type_embedding.weight.new_tensor(types, dtype=torch.long)))
-        encoded_rows = [own_types.new_zeros(self.hidden_size)]
-        encoded_layers = []
-        for layer in topology._layers:
-            own = own_types[layer.start:layer.end]
-            if layer.successor_width:
-                successors = torch.stack([encoded_rows[row] for row in layer.successor_rows])
-                pooled = successors.reshape(len(own), layer.successor_width, self.hidden_size).sum(dim=1)
+        return self.encode_many([topology])[topology]
+
+    def encode_many(self, graphs: Iterable[MapTopology]) -> dict[MapTopology, TopologyEmbeddings]:
+        """Combine disconnected maps into one reverse sweep, one update per layer."""
+        graphs = tuple(dict.fromkeys(graphs))
+        if not graphs:
+            return {}
+        groups = {}
+        for graph in graphs:
+            for level in graph._layers:
+                groups.setdefault(graph.nodes[level.start].layer, []).append((graph, level))
+
+        # Edges point into the already encoded prefix (0 is padding). Keep an
+        # inverse permutation to restore each map's canonical node order.
+        rows = {graph: [0] for graph in graphs}
+        types, geometry, edges, layers = [], [], [], []
+        for layer in sorted(groups, reverse=True):
+            blocks = groups[layer]
+            width = max(level.successor_width for _, level in blocks)
+            start = len(types)
+            for graph, level in blocks:
+                offsets = rows[graph]
+                for i in range(level.start, level.end):
+                    node = graph.nodes[i]
+                    types.append(self._type_rows[node.node_type_id])
+                    geometry.append((layer / 16, (node.node_id & 0xffff) / 8, len(node.successor_ids)))
+                    j = (i - level.start) * level.successor_width
+                    edges.extend(offsets[r] for r in level.successor_rows[j:j + level.successor_width])
+                    edges.extend([0] * (width - level.successor_width))
+                    offsets.append(len(types))
+            layers.append((len(types) - start, width))
+
+        device = self.node_type_embedding.weight.device
+        order = [r for graph in graphs for r in rows[graph][1:]]
+        indices = torch.tensor(types + edges + order, dtype=torch.long, device=device)
+        own = self.type_projection(self.node_type_embedding(indices[:len(types)]))
+        own = own + self.geometry(own.new_tensor(geometry))
+        encoded = [own.new_zeros(1, self.hidden_size)]
+        offset = len(types)
+        for chunk, (_, width) in zip(own.split([n for n, _ in layers]), layers):
+            if width:
+                end = offset + len(chunk) * width
+                successors = torch.cat(encoded).index_select(0, indices[offset:end])
+                pooled = successors.view(len(chunk), width, -1).sum(1)
+                offset = end
             else:
-                pooled = torch.zeros_like(own)
-            encoded = silu(self.update(torch.cat((own, pooled), dim=-1)))
-            encoded_rows.extend(encoded.unbind(0))
-            encoded_layers.append(encoded)
-        return TopologyEmbeddings(topology, torch.cat(encoded_layers, dim=0))
+                pooled = torch.zeros_like(chunk)
+            encoded.append(silu(self.update(torch.cat((chunk, pooled), dim=-1))))
+        flat = torch.cat(encoded).index_select(0, indices[offset:])
+        return {g: TopologyEmbeddings(g, v) for g, v in zip(graphs, flat.split([len(g.nodes) for g in graphs]))}
 
 
 class RolloutTopologyCache:
@@ -156,6 +190,10 @@ class RolloutTopologyCache:
 
     @torch.no_grad()
     def get(self, topology: MapTopology, *, parameter_version: int) -> TopologyEmbeddings:
+        return self.get_many([topology], parameter_version=parameter_version)[topology]
+
+    @torch.no_grad()
+    def get_many(self, graphs: Iterable[MapTopology], *, parameter_version: int) -> dict[MapTopology, TopologyEmbeddings]:
         # In-place optimizer steps and weight loads advance the tensor version counters.
         params = tuple((id(p), None if p.is_inference() else p._version, p.device, p.dtype)
                        for p in self.encoder.parameters())
@@ -166,14 +204,19 @@ class RolloutTopologyCache:
             self._maps.clear()
             self._stamp = stamp
 
-        cached = self._maps.get(topology)
-        if cached is None:
-            self.misses += 1
-            cached = self.encoder(topology)
-            self._maps[topology] = cached
+        result = {}
+        missing = []
+        for graph in dict.fromkeys(graphs):
+            if graph in self._maps:
+                self.hits += 1
+                result[graph] = self._maps[graph]
+                self._maps.move_to_end(graph)
+            else:
+                missing.append(graph)
+        self.misses += len(missing)
+        for graph, embedding in self.encoder.encode_many(missing).items():
+            # Cache single-map storage, not a view retaining an entire inference batch.
+            result[graph] = self._maps[graph] = TopologyEmbeddings(graph, embedding.values.clone())
             if len(self._maps) > self.max_maps:
                 self._maps.popitem(last=False)
-        else:
-            self.hits += 1
-            self._maps.move_to_end(topology)
-        return cached
+        return result

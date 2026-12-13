@@ -1296,3 +1296,394 @@ Combat 和 Resource 取自 12M 第 582 轮快照，Map 取自 15% 门槛续训�
 | Combat `g1` | 1,221 | 164,461 | 17,016 |
 | Resource `g2` | 924 | 19,504 | 4,663 |
 | Map `g1`（冻结） | 372 | 6,291 | 0 |
+
+### 2026-12-11 无头环境卡住后的续训恢复
+
+第 860 轮于 18:10:40（新加坡时间）保存，累计 18,108,997 个训练交互。随后一个无头子进程持续占用 CPU，采样器等待该子进程，未完成轮次未写入存档。终止卡住的子进程后，训练入口按缺少真实终局退出。排障日志位于远端本分支的 `recovery-860/`。
+
+19:14:02 从经 SHA-256 校验的第 860 轮 `latest.pt` 恢复，本机快照和结束记录监看随之重启。第 861 轮已正常完成，累计 18,133,396 个训练交互。门槛、Combat 的 `3e-4`、Resource 的 `1e-4` 和 Map 冻结均已重新核对。
+
+| 模型 | 恢复首轮版本 | 累计 Adam 步 | 恢复首轮可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,226 | 165,248 | 17,632 |
+| Resource `g2` | 929 | 19,749 | 5,053 |
+| Map `g1`（冻结） | 372 | 6,291 | 0 |
+
+## 2026-12-11 从 18M 降低 Resource 学习率后续训 2M 结束
+
+20:57:56（新加坡时间）结束，退出码 0。结束于第 945 轮、20,017,407 个训练交互，较起点新增 2,014,647。PPO 样本来自已核实的 90 轮训练日志。
+已核对 Map 版本、Adam 步和权重与起点一致，新增 PPO 样本为零。
+
+| 模型 | 结束版本 | 累计 Adam 步 | 本次可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,310 | 180,831 | 1,457,484 |
+| Resource `g2` | 1,013 | 23,719 | 418,869 |
+| Map `g1` | 372 | 6,291 | 0 |
+
+检查点为 `/workspace/ZeroDefect/out/routed-a0-act2-clear-map8m-frozen-resource-lr1e4-from18m-2m/latest.pt`，日志为 `/workspace/ZeroDefect/out/routed-a0-act2-clear-map8m-frozen-resource-lr1e4-from18m-2m/metrics.jsonl`，快照和评估位于 `/workspace/ZeroDefect/out/routed-a0-act2-clear-map8m-frozen-resource-lr1e4-from18m-2m/snapshots/` 和 `/workspace/ZeroDefect/out/routed-a0-act2-clear-map8m-frozen-resource-lr1e4-from18m-2m/evaluations/`。
+
+## 2026-12-11 20M Defect A1 评估 128 局计划
+
+取低 Resource 学习率分支第 945 轮的 20M 快照，训练计数为 20,017,407。用 `evaluate_routed.py` 评估 Defect A1 共 128 局，沿用同一快照的 A0 评估种子 24113 和 64 环境。新增 Adam 步及 PPO 样本均为零。
+
+| 模型 | 版本 | 累计 Adam 步 | 来源可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,310 | 180,831 | 8,696,431 |
+| Resource `g2` | 1,013 | 23,719 | 2,475,573 |
+| Map `g1`（冻结） | 372 | 6,291 | 1,567,792 |
+
+报告写入远端实验目录的 `diagnostics/20m-a1-128/`。
+
+## 2026-12-11 20M Defect A1 评估 128 局完成
+
+退出码 0，128 局均到达真实终局，游戏和策略种子逐项匹配同一快照的 A0 评估。Combat `g1` 版本 1,310，Resource `g2` 版本 1,013，Map `g1` 版本 372。累计 Adam 步和可核实 PPO 样本沿用计划表，本评估新增均为零。
+
+远端报告为 `/workspace/ZeroDefect/out/routed-a0-act2-clear-map8m-frozen-resource-lr1e4-from18m-2m/diagnostics/20m-a1-128/evaluation.json`，本机副本为 `out/diagnostics/act2-clear-resource-lr1e4-from18m/evaluation-20m-a1-128.json`。
+
+## 2026-12-11 从 20M 切到 Defect A1 续训 2M 计划
+
+从低 Resource 学习率分支第 945 轮、20,017,407 个真实训练交互的结束存档恢复。核对三套权重和 Adam 与用于 A1 基线评估的 20M 快照一致。训练与百万步评估使用 Defect A1，继续使用第二幕 Boss 击杀门槛、64 环境、20 线程、CUDA FP32、每轮 4 组各 16 局。Combat 保持 `3e-4`，Resource 保持 `1e-4`，8M Map 冻结。
+
+| 模型 | 起始版本 | 累计 Adam 步 | 来源可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,310 | 180,831 | 8,696,431 |
+| Resource `g2` | 1,013 | 23,719 | 2,475,573 |
+| Map `g1`（冻结） | 372 | 6,291 | 1,567,792 |
+
+以达到累计 22,017,407 步的首个完整轮次为终点。21M 和 22M 各用相同种子 24113 在 A1 评估 128 局。输出位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/`，本机监看该分支的百万步快照。
+
+### 2026-12-11 A1 续训启动与首轮验证
+
+21:21:58（新加坡时间）在远端会话 `zerodefect-a1-from20m-2m` 启动。已核对结束存档和用于 A1 基线的 20M 快照权重及 Adam 一致。首轮结束于第 946 轮、20,039,659 个真实训练交互，实际存档确认训练与评估均为 Defect A1。Boss 击杀门槛和两项学习率已从首轮日志核实。本机快照回传和结束记录已启动。
+
+| 模型 | 首轮结束版本 | 累计 Adam 步 | 首轮可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,311 | 181,081 | 15,969 |
+| Resource `g2` | 1,014 | 23,771 | 4,789 |
+| Map `g1`（冻结） | 372 | 6,291 | 0 |
+
+## 2026-12-11 从 20M 切到 Defect A1 续训 2M 结束
+
+23:05:47（新加坡时间）结束，退出码 0。结束于第 1,047 轮、22,031,868 个训练交互，较起点新增 2,014,461。PPO 样本来自已核实的 102 轮训练日志。
+已核对 Map 版本、Adam 步和权重与起点一致，新增 PPO 样本为零。
+
+| 模型 | 结束版本 | 累计 Adam 步 | 本次可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,412 | 195,941 | 1,463,932 |
+| Resource `g2` | 1,115 | 27,379 | 414,312 |
+| Map `g1` | 372 | 6,291 | 0 |
+
+检查点为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/latest.pt`，日志为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/metrics.jsonl`，快照和评估位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/snapshots/` 和 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/evaluations/`。
+
+## 2026-12-11 21M 与 22M 的 A1 Combat、Resource 交叉诊断计划
+
+以 21M 和 22M 的百万步快照为来源，固定共同的 8M Map，交叉组合两版 Combat 和 Resource。四种组合各用原来的 128 对游戏与策略种子评估 Defect A1。对两个完整组合各固定抽取 48 条轨迹，在相同观测与候选集下比较出牌、用药、抓牌、购物和其他资源选择。新增 Adam 步及 PPO 样本均为零。
+
+| 快照 | 模型 | 版本 | 累计 Adam 步 | 来源可核实 PPO 样本 |
+|---|---|---:|---:|---:|
+| 21M | Combat `g1` | 1,353 | 187,289 | 9,416,172 |
+| 21M | Resource `g2` | 1,056 | 25,112 | 2,676,768 |
+| 22M | Combat `g1` | 1,411 | 195,703 | 10,145,227 |
+| 22M | Resource `g2` | 1,114 | 27,341 | 2,885,501 |
+| 两档 | Map `g1`（冻结） | 372 | 6,291 | 1,567,792 |
+
+远端诊断产物写入本实验的 `diagnostics/combat-resource-21m-vs-22m/`。
+
+## 2026-12-11 21M 与 22M 的 A1 Combat、Resource 交叉诊断完成
+
+四种组合各完成 128 局真实终局，共 512 局。确认各组种子逐项一致，Map 权重逐张量一致。两个完整组合各用 48 条轨迹，完成 18,152 个 Combat 决策和 5,122 个 Resource 决策的同局面打分。模型版本、累计 Adam 步及可核实 PPO 样本沿用计划表，本诊断新增均为零。
+
+远端报告位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/combat-resource-21m-vs-22m/results.json`。本机逐局数据和策略记录位于 `out/diagnostics/act2-clear-a1-from20m/`，文件名为 `combat-resource-21m-vs-22m.json` 和 `strategy-21m-vs-22m.md`。
+
+## 2026-12-11 回滚 A1 分支到 21M 并降低 Combat 学习率计划
+
+用 A1 分支的 21M 快照恢复第 988 轮、21,003,804 个真实训练交互，补入该轮已完成的 A1 评估记录。将 Combat 配置和 Adam 参数组的学习率从 `3e-4` 改为 `1e-4`，继承三套权重、Adam 矩、计数与 RNG。Resource 保持 `1e-4`，8M Map 冻结，门槛保持击杀第二幕 Boss。
+
+| 模型 | 恢复版本 | 累计 Adam 步 | 来源可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,353 | 187,289 | 9,416,172 |
+| Resource `g2` | 1,056 | 25,112 | 2,676,768 |
+| Map `g1`（冻结） | 372 | 6,291 | 1,567,792 |
+
+替换当前分支的 `latest.pt`，删除第 988 轮之后的快照和备份。活跃训练日志恢复到第 988 轮，后续日志和评估归档到 `diagnostics/rollback-to-21m/`。本机回传回滚后的 `latest.pt`。本次新增 Adam 步和 PPO 样本均为零。
+
+## 2026-12-11 A1 分支回滚到 21M 完成
+
+23:36:23（新加坡时间）将 A1 分支的 `latest.pt` 恢复至第 988 轮、21,003,804 个训练交互。Combat 配置和 Adam 学习率均为 `1e-4`。已核对三套权重、Adam 矩、RNG、版本和优化步数与 21M 源快照一致。各模型计数沿用计划表，本次新增 Adam 步与 PPO 样本均为零。
+
+原第 1,047 轮的 `latest.pt` 已由回滚存档替换，第 998、1,034 轮备份及 22M 快照已删除。第 989 至 1,047 轮日志及 22M 评估归档于 `diagnostics/rollback-to-21m/`。本机 `out/checkpoints/remote-fallback.pt` 已同步，SHA-256 与远端回滚后的 `latest.pt` 一致。
+
+## 2026-12-13 从回滚后的 21M 继续 A1 训练 2M 计划
+
+从 A1 分支回滚后的 `latest.pt` 恢复第 988 轮、21,003,804 个真实训练交互，沿用存档的三套权重、Adam、调度与 RNG。继续使用 Defect A1 和第二幕 Boss 击杀门槛，Combat 与 Resource 均使用 `1e-4`，8M Map 冻结。沿用 64 环境、20 线程、CUDA FP32、每轮 4 组各 16 局及原有采样配置。
+
+| 模型 | 起始版本 | 累计 Adam 步 | 来源可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,353 | 187,289 | 9,416,172 |
+| Resource `g2` | 1,056 | 25,112 | 2,676,768 |
+| Map `g1`（冻结） | 372 | 6,291 | 1,567,792 |
+
+在累计至少 23,003,804 步的首个完整轮次结束，22M 和 23M 各用种子 24113 评估 128 局。继续写入当前 A1 分支的日志、快照、评估和 `latest.pt`。本机监看从 22M 起的新快照。
+
+### 2026-12-13 回滚后续训启动与首轮验证
+
+11:04:19（新加坡时间）在远端会话 `zerodefect-a1-from-rolled21m-2m` 启动。已核对恢复点与回滚后的 SHA-256 一致，起点检查点和本段运行日志保存于当前分支的 `continuation-from21m/`。
+
+首轮结束于第 989 轮、21,019,191 个真实训练交互。实际存档为 Defect A1，第一轮验证了第二幕 Boss 击杀门槛、两项 `1e-4` 学习率及 Map 冻结。本机快照监看和结束记录已绑定这次续训。
+
+| 模型 | 首轮结束版本 | 累计 Adam 步 | 首轮可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,354 | 187,461 | 10,938 |
+| Resource `g2` | 1,057 | 25,164 | 3,284 |
+| Map `g1`（冻结） | 372 | 6,291 | 0 |
+
+
+## 2026-12-13 从回滚后的 21M 继续 A1 训练 2M 结束
+
+13:00:08（新加坡时间）结束，退出码 0。结束于第 1,073 轮、23,016,947 个训练交互，较起点新增 2,013,143。可核实 PPO 样本来自 85 轮。训练日志确认 Combat 和 Resource 全程使用 1e-4，Map 冻结于版本 372，新增 PPO 样本和 Adam 步均为零。
+
+| 模型 | 结束版本 | 累计 Adam 步 | 本次可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,438 | 208,608 | 1,456,179 |
+| Resource `g2` | 1,141 | 28,272 | 420,712 |
+| Map `g1`（冻结） | 372 | 6,291 | 0 |
+
+结束检查点为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/latest.pt`。本段运行日志位于 `continuation-from21m/console.log`，22M、23M 的快照和评估位于该分支的 `snapshots/` 和 `evaluations/`。
+
+## 2026-12-13 21M、新 22M、23M 的 A1 新种子各 300 局评估计划
+
+取回滚后续训的三档百万步快照，实际训练交互分别为 21,003,804、22,019,544、23,016,947。每档 Defect A1 完整运行 300 局，三档共用评估种子 24114 生成的 300 对游戏和策略种子。逐项检查新种子与之前的 128 局评估和 300 局对照无重合。沿用 64 环境和原评估口径，新增 Adam 步和 PPO 样本均为零。
+
+| 快照 | Combat g1 版本 / Adam / 可核实 PPO 样本 | Resource g2 版本 / Adam / 可核实 PPO 样本 | Map g1 版本 / Adam / 可核实 PPO 样本 |
+|---|---|---|---|
+| 21M | 1,353 / 187,289 / 9,416,172 | 1,056 / 25,112 / 2,676,768 | 372 / 6,291 / 1,567,792 |
+| 新 22M | 1,396 / 198,333 / 10,151,182 | 1,099 / 26,670 / 2,888,630 | 372 / 6,291 / 1,567,792 |
+| 23M | 1,438 / 208,608 / 10,872,351 | 1,141 / 28,272 / 3,097,480 | 372 / 6,291 / 1,567,792 |
+
+远端报告写入本实验的 `diagnostics/a1-21m-22m-23m-fresh-300/`。
+
+## 2026-12-13 21M、新 22M、23M 的 A1 新种子各 300 局评估完成
+
+退出码 0，三档各 300 局均到达真实终局。已核对三档逐项复用同一批新种子，与原 128 局及此前 300 局对照的种子均无重合。三个模型的版本、累计 Adam 步和来源可核实 PPO 样本沿用计划表，本评估新增均为零。
+
+远端报告位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a1-21m-22m-23m-fresh-300/`。本机报告和种子清单位于 `out/diagnostics/act2-clear-a1-21m-22m-23m-fresh-300/`。
+
+## 2026-12-13 从 23M 继续 A1 训练 3M 计划
+
+从 Defect A1 第 1,073 轮评估完成后的 `latest.pt` 恢复，累计训练交互从 23,016,947 增至至少 26,016,947，在首个达标的完整轮次结束。沿用第二幕通关门槛、64 环境、Combat 和 Resource 学习率 1e-4、关闭 SIL、冻结 Map。24M、25M、26M 各按原配置评估 128 局。
+
+| 模型 | 起点版本 | 累计 Adam 步 | 起点累计可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,438 | 208,608 | 10,872,351 |
+| Resource g2 | 1,141 | 28,272 | 3,097,480 |
+| Map g1（冻结） | 372 | 6,291 | 1,567,792 |
+
+远端目录为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/`。本段起点与日志存入 `continuation-from23m/`，本机从 24M 起监看 `snapshots/`，回传到 `out/checkpoints/remote-fallback.pt`。
+
+### 2026-12-13 23M 续训启动及首轮核对
+
+15:36:56（新加坡时间）在远端 tmux 会话 `zerodefect-a1-from23m-3m` 启动。首轮完成于第 1,074 轮、23,049,663 个训练交互。Combat g1 版本 1,439，新增 24,369 个 PPO 样本。Resource g2 版本 1,142，新增 6,202 个 PPO 样本。两者学习率均为 1e-4。Map g1 维持版本 372，新增样本和更新次数均为零。本机回传和完成记录日志位于 `out/a1-from23m-plus3m/`。
+
+## 2026-12-13 Defect 25M 的 A10 独立评估计划
+
+使用 A1 第 1,152 轮、25,009,216 个训练交互的快照，运行 128 局 A10。沿用种子 24113，与同一快照的 A1 评估对照。独立评估不更新权重，新增 Adam 步和 PPO 样本均为零。累计可核实样本包含从 23M 续训至 25M 的 79 轮训练日志。
+
+| 模型 | 版本 | 累计 Adam 步 | 累计可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,517 | 227,475 | 12,308,673 |
+| Resource g2 | 1,220 | 31,760 | 3,516,852 |
+| Map g1（冻结） | 372 | 6,291 | 1,567,792 |
+
+远端报告目录为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a10-25m-128/`，本机目录为 `out/diagnostics/a10-25m-128/`。
+
+## 2026-12-13 Defect 25M 的 A10 独立评估完成
+
+退出码 0，32 个并行环境，128 局均正常结束。与 25M 的 A1 报告逐项核对了游戏和策略种子。评估使用第 1,152 轮快照，结束时 Combat g1、Resource g2、Map g1 的版本、累计 Adam 步、累计可核实 PPO 样本分别为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852、372 / 6,291 / 1,567,792。三模型均无新增训练样本或优化器更新。
+
+远端报告为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a10-25m-128/evaluation-a10.json`。本机 `out/diagnostics/a10-25m-128/` 内的 `evaluation-a10.json` 与 `evaluation-a1.json` 已核对 SHA-256。
+
+## 2026-12-13 25M 战斗策略 A1 与 A10 意图对照计划
+
+沿用 25M 第 1,152 轮、25,009,216 个训练交互的快照。Combat g1、Resource g2 和 Map g1 的版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852 和 372 / 6,291 / 1,567,792。仅对 Combat 做前向推理。固定 Defect 牌组和玩家状态，用相同种子成对生成第一幕战斗，比较原始决策和仅替换攻击伤害后的决策。三模型新增 Adam 步和 PPO 样本均为零。产物放在 `out/diagnostics/intent-25m/`。
+
+## 2026-12-13 25M 战斗策略意图对照完成
+
+本机两项诊断均正常结束。25M 第 1,152 轮的 Combat g1、Resource g2、Map g1 结束版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852 和 372 / 6,291 / 1,567,792。三模型新增训练样本和优化器更新均为零。汇总与逐局数据位于 `out/diagnostics/intent-25m/` 的 `report.md`、`pairs.json` 和 `turns.json`。
+
+## 2026-12-13 25M 敌人 ID 单变量对照计划
+
+复用意图诊断的 288 个第一幕 A1 开局。每次仅把一个敌人槽位的生物 ID 换成同批开局中出现过的另一种敌人，每局独立抽取 16 次。使用第 1,152 轮、25,009,216 步快照。Combat g1、Resource g2、Map g1 的版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852 和 372 / 6,291 / 1,567,792。仅推理，三模型不新增 Adam 步或 PPO 样本。产物写入 `out/diagnostics/intent-25m/`。
+
+## 2026-12-13 25M 敌人 ID 单变量对照完成
+
+第 1,152 轮快照的 288 个开局已完成 4,608 次替换推理。结束时 Combat g1、Resource g2、Map g1 的版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852 和 372 / 6,291 / 1,567,792，新增 Adam 步与训练样本均为零。报告及逐次结果见 `out/diagnostics/intent-25m/enemy-id.md` 与 `enemy-id.json`。
+
+## 2026-12-13 从 23M 继续 A1 训练 3M 结束
+
+18:26:28（新加坡时间）结束，退出码 0。结束于第 1,193 轮、26,016,951 个训练交互，较起点新增 3,000,004。PPO 样本来自已核实的 120 轮训练日志。
+已核对 Map 版本、Adam 步和权重与起点一致，新增 PPO 样本为零。
+
+| 模型 | 结束版本 | 累计 Adam 步 | 本次可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat `g1` | 1,558 | 236,309 | 2,161,764 |
+| Resource `g2` | 1,261 | 33,997 | 632,473 |
+| Map `g1` | 372 | 6,291 | 0 |
+
+检查点为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/latest.pt`，日志为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/metrics.jsonl`，快照和评估位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/snapshots/` 和 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/evaluations/`。
+
+## 2026-12-13 25M 同敌人真实意图替换计划
+
+复用第一幕 A1 的 288 个开局，在同一场战斗继续推进，记录同种敌人后续实际展示的整组意图，替换开局中一个正在攻击的敌人的意图，比较下一张出牌分布。第 1,152 轮、25,009,216 步快照的 Combat g1、Resource g2、Map g1 版本 / 累计 Adam 步 / 累计可核实 PPO 样本为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852 和 372 / 6,291 / 1,567,792。仅用 Combat 推理，不新增 Adam 步或训练样本。输出目录为 `out/diagnostics/intent-25m/`。
+
+## 2026-12-13 25M 同敌人真实意图替换完成
+
+第 1,152 轮快照完成 719 个意图对照。Combat g1、Resource g2、Map g1 结束版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,517 / 227,475 / 12,308,673、1,220 / 31,760 / 3,516,852 和 372 / 6,291 / 1,567,792。新增 Adam 步和训练样本均为零。产物为 `out/diagnostics/intent-25m/moves.md`、`moves.json` 和 `moves.py`。
+
+## 2026-12-13 26M 单独评估 300 局计划
+
+只加载 Defect A1 第 1,193 轮、26,016,951 个训练交互的 26M 快照。沿用 23M 独立评估的种子 24114、300 组游戏与策略种子、64 环境和远端评估入口。仅推理，新增 Adam 步和 PPO 样本均为零。
+
+| 模型 | 版本 | 累计 Adam 步 | 累计可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,558 | 236,309 | 13,034,115 |
+| Resource g2 | 1,261 | 33,997 | 3,729,953 |
+| Map g1（冻结） | 372 | 6,291 | 1,567,792 |
+
+远端报告写入本训练分支的 `diagnostics/a1-26m-300/`，本机报告保存至 `out/diagnostics/act2-clear-a1-26m-300/`。
+
+## 2026-12-13 26M 单独评估 300 局完成
+
+退出码 0，300 局全部到达真实终局。已逐项核对游戏和策略种子与 23M 的 300 局报告一致，本机与远端报告 SHA-256 一致。结束检查点仍为第 1,193 轮、26,016,951 步的 26M 快照。版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 Combat g1 1,558 / 236,309 / 13,034,115，Resource g2 1,261 / 33,997 / 3,729,953，Map g1 372 / 6,291 / 1,567,792。本次新增 Adam 步和训练样本均为零。
+
+远端报告位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a1-26m-300/evaluation-26m.json`。本机报告及种子清单位于 `out/diagnostics/act2-clear-a1-26m-300/`。
+
+## 2026-12-13 从 26M 继续 A1 训练至 30M 计划
+
+从第 1,193 轮评估完成后的 `latest.pt` 恢复，累计训练交互从 26,016,951 增至至少 30,000,000，首个达标的完整轮次结束后停止。沿用 Defect A1、第二幕通关门槛、64 环境、Combat 和 Resource 学习率 1e-4、关闭 SIL、冻结 Map。27M 至 30M 每百万步使用种子 24113 评估 128 局。
+
+| 模型 | 起点版本 | 累计 Adam 步 | 起点累计可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,558 | 236,309 | 13,034,115 |
+| Resource g2 | 1,261 | 33,997 | 3,729,953 |
+| Map g1（冻结） | 372 | 6,291 | 1,567,792 |
+
+远端目录为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/`，本段起点和日志存入 `continuation-from26m/`。本机监看该分支的 `snapshots/`，回传至 `out/checkpoints/remote-fallback.pt`。
+
+### 2026-12-13 26M 至 30M 续训启动与首轮核对
+
+19:32:05（新加坡时间）在远端 tmux 会话 `zerodefect-a1-from26m-to30m` 启动。第 1,194 轮结束时累计 26,045,530 个训练交互。已比较起点和首轮存档，实验配置及 Map 权重一致，64 个环境运行中。本机监看及结束记录日志位于 `out/a1-from26m-to30m/`。
+
+| 模型 | 首轮结束版本 | 累计 Adam 步 | 首轮可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,559 | 236,541 | 20,930 |
+| Resource g2 | 1,262 | 34,014 | 5,734 |
+| Map g1（冻结） | 372 | 6,291 | 0 |
+
+## 2026-12-13 26M 获胜种子回放计划
+
+读取 300 局报告，按报告顺序使用获胜局的原始游戏种子与策略种子复跑，核对终局，记录非战斗决策。使用第 1,193 轮、26,016,951 步的快照。版本 / 累计 Adam 步 / 可核实 PPO 样本为 Combat g1 1,558 / 236,309 / 13,034,115，Resource g2 1,261 / 33,997 / 3,729,953，Map g1 372 / 6,291 / 1,567,792。只推理，不新增训练样本或优化器步。产物位于 `out/diagnostics/act2-clear-a1-26m-300/`。
+
+## 2026-12-13 26M 获胜种子回放完成
+
+原报告第 82 局在 64 环境回放中复现了第 48 层胜利与第二幕 8 胜。异步重跑结果存在差异，原报告未记录完整动作，不能逐步比对。回放前后均为第 1,193 轮 26M 快照，版本 / 累计 Adam 步 / 可核实 PPO 样本为 Combat g1 1,558 / 236,309 / 13,034,115，Resource g2 1,261 / 33,997 / 3,729,953，Map g1 372 / 6,291 / 1,567,792。新增 Adam 步与训练样本均为零。记录见 `out/diagnostics/act2-clear-a1-26m-300/A892032A9347.md` 和同名 JSON。
+
+## 2026-12-13 26M 第二幕首领回放核对计划
+
+用 A892032A9347 和原策略种子回放第 33 层，核对先前记录的入场状态与战后生命。沿用第 1,193 轮 26M 快照，版本 / 累计 Adam 步 / 可核实 PPO 样本为 Combat g1 1,558 / 236,309 / 13,034,115，Resource g2 1,261 / 33,997 / 3,729,953，Map g1 372 / 6,291 / 1,567,792。仅推理，新增训练样本和优化器步均为零。产物位于 `out/diagnostics/act2-clear-a1-26m-300/`。
+
+## 2026-12-13 26M 第二幕首领回放核对完成
+
+同种子异步回放中找到另一条首领战前后生命同为 75 和 67 的通关轨迹，入场牌组和遗物未完全匹配，作为对照保存在 `out/diagnostics/act2-clear-a1-26m-300/boss33-comparison.json`。仍使用第 1,193 轮 26M 快照，版本 / 累计 Adam 步 / 可核实 PPO 样本为 Combat g1 1,558 / 236,309 / 13,034,115，Resource g2 1,261 / 33,997 / 3,729,953，Map g1 372 / 6,291 / 1,567,792。新增训练样本与 Adam 步均为零。
+
+## 2026-12-13 从 26M 继续 A1 训练至 30M 结束
+
+23:17:07（新加坡时间）正常结束，退出码 0。第 1,347 轮累计 30,009,471 个训练交互，本段新增 3,992,520。已核对 154 轮日志，起止实验配置与 Map 权重一致。
+
+| 模型 | 结束版本 | 累计 Adam 步 | 本段可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,712 | 267,016 | 2,861,899 |
+| Resource g2 | 1,415 | 43,155 | 851,252 |
+| Map g1（冻结） | 372 | 6,291 | 0 |
+
+远端结束检查点为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/latest.pt`，同目录下的 `metrics.jsonl`、`snapshots/` 和 `evaluations/` 保存训练日志、快照和评估报告。
+
+## 2026-12-13 27M 和 28M 的 Defect A10 各 300 局评估计划
+
+分别加载第 1,231 轮（27,024,072 步）和第 1,269 轮（28,006,800 步）的快照。仅评估时覆盖难度为 A10，使用 64 环境、种子 24114，各跑 300 局。两档复用同一组游戏和策略种子。仅推理，新增 Adam 步和 PPO 样本均为零。
+
+| 快照 | Combat g1 版本 / Adam / 可核实 PPO 样本 | Resource g2 版本 / Adam / 可核实 PPO 样本 | Map g1 版本 / Adam / 可核实 PPO 样本 |
+|---|---|---|---|
+| 27M | 1,596 / 243,287 / 13,761,560 | 1,299 / 35,964 / 3,940,560 | 372 / 6,291 / 1,567,792 |
+| 28M | 1,634 / 250,417 / 14,466,047 | 1,337 / 38,353 / 4,150,267 | 372 / 6,291 / 1,567,792 |
+
+远端目录为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a10-27m-28m-300/`，本机目录为 `out/diagnostics/a10-27m-28m-300/`。
+
+## 2026-12-13 27M 和 28M 的 Defect A10 各 300 局评估完成
+
+退出码 0，两个快照各 300 局均到达真实终局，无引擎错误。已逐项核对两档游戏及策略种子一致，难度均为 A10。本机报告 SHA-256 与远端一致。结束检查点仍为 27M（第 1,231 轮）和 28M（第 1,269 轮），新增 Adam 步和训练样本均为零。
+
+| 快照 | Combat g1 版本 / Adam / 可核实 PPO 样本 | Resource g2 版本 / Adam / 可核实 PPO 样本 | Map g1 版本 / Adam / 可核实 PPO 样本 |
+|---|---|---|---|
+| 27M | 1,596 / 243,287 / 13,761,560 | 1,299 / 35,964 / 3,940,560 | 372 / 6,291 / 1,567,792 |
+| 28M | 1,634 / 250,417 / 14,466,047 | 1,337 / 38,353 / 4,150,267 | 372 / 6,291 / 1,567,792 |
+
+本机报告为 `out/diagnostics/a10-27m-28m-300/evaluation-27m.json` 和 `evaluation-28m.json`，种子清单为同目录的 `seeds.json`。远端报告位于 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a10-27m-28m-300/`。
+
+## 2026-12-13 26M 的 Defect A10 300 局评估计划
+
+只加载第 1,193 轮（26,016,951 步）快照，复用 27M、28M 的 A10 评估设置，64 环境、种子 24114、300 局。Combat g1、Resource g2、Map g1 的版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,558 / 236,309 / 13,034,115、1,261 / 33,997 / 3,729,953 和 372 / 6,291 / 1,567,792。本次只推理，不新增 Adam 步或训练样本。报告保存至 `out/diagnostics/a10-26m-300/`。
+
+## 2026-12-13 26M 的 Defect A10 300 局评估完成
+
+退出码 0，300 局全部正常到达终局。已逐局核对 26M、27M、28M 的游戏与策略种子一致，26M 报告本机与远端 SHA-256 一致。结束检查点仍为第 1,193 轮、26,016,951 步。Combat g1、Resource g2、Map g1 的版本 / 累计 Adam 步 / 累计可核实 PPO 样本分别为 1,558 / 236,309 / 13,034,115、1,261 / 33,997 / 3,729,953 和 372 / 6,291 / 1,567,792。新增 Adam 步和训练样本均为零。
+
+本机报告和种子清单位于 `out/diagnostics/a10-26m-300/`。远端报告为 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/diagnostics/a10-26m-300/evaluation-26m.json`。
+
+## 2026-12-13 A1 分支回滚至 27M 完成
+
+远端 `/workspace/ZeroDefect/out/routed-a1-act2-clear-map8m-frozen-resource-lr1e4-from20m-2m/latest.pt` 与本机 `out/checkpoints/remote-fallback.pt` 已恢复为原始 27M 快照（第 1,231 轮、27,024,072 个训练交互）。两端 SHA-256 均为 `f8bc967bbe88c322b7e2b9f419948a259e5a77cc59a5dc74617ba486621fe062`。快照保存于该轮评估之前，下次恢复时将先执行待评估任务。本次未启动训练，新增 Adam 步与 PPO 样本均为零。
+
+| 模型 | 恢复版本 | 累计 Adam 步 | 累计可核实 PPO 样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,596 | 243,287 | 13,761,560 |
+| Resource g2 | 1,299 | 35,964 | 3,940,560 |
+| Map g1（冻结） | 372 | 6,291 | 1,567,792 |
+
+已删除 28M、29M、30M 快照和第 1,300、1,321、1,342 轮备份。活跃日志截至第 1,231 轮。第 1,232 至 1,347 轮日志、后续三份训练内评估及回滚清单归档于该分支的 `diagnostics/rollback-to-27m/`。独立评估报告保留原位。
+
+## 2026-12-14 Map g2 迁移和本机验证
+
+配置变更范围为 Map g2 的完整路径搜索、独立监督回放和训练入口。迁移验证使用 A1 第 1,231 轮、27,024,072 步的 27M 快照，原 Map g1 的版本 372、Adam 6,291 步及 1,567,792 个历史 PPO 样本不计入 g2。仅生成本机初始存档并验证，未安排生产训练或胜率评估。
+
+| 模型 | 迁移后版本 | 累计 Adam 步 | 可核实训练样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,596 | 243,287 | 13,761,560 PPO |
+| Resource g2 | 1,299 | 35,964 | 3,940,560 PPO |
+| Map g2 | 0 | 0 | 0 监督样本 |
+
+迁移验证已完成。检查点为 `out/g2-checks/import/initial.pt`，两套继承模型的状态字典、优化器、版本和随机数状态与 27M 一致。Map g2 使用默认每次最多 64 条完整路径、每批搜索 16 条、每轮 8 个 64 样本监督小批。原 `out/checkpoints/remote-fallback.pt` 保留。后续本机小模型的采样、更新、断点和指标测试独立于上述存档，不计入该分支。
+
+## 2026-12-14 Map g2 当轮监督和离线采样计划
+
+取消 Map 跨轮回放。常规训练默认每轮 4 组 × 16 局，Map 只使用当轮被采用的计划。每个正数百万步快照发布后，固定三套模型独立采样 5,000 局，采完再单独更新 Map。离线采样另计交互。计划用隔离的小模型验证两种训练和断点恢复，不启动生产训练。
+
+| 模型 | 基线版本 | Adam 步 | 可核实训练样本 |
+|---|---:|---:|---:|
+| Combat g1 | 1,596 | 243,287 | 13,761,560 PPO |
+| Resource g2 | 1,299 | 35,964 | 3,940,560 PPO |
+| Map g2 | 0 | 0 | 0 监督样本 |
+
+基线为 `out/g2-checks/import/initial.pt`。保持代号及权重，旧存档读取时丢弃 Map 回放内容。
+
+### 2026-12-14 当轮监督与离线采样验证完成
+
+确认每次跨过百万步先归档三套模型和优化器，再用同一批固定 5,000 局生成性能报告并训练 Map，取代原 128 局评估。保留整数 M 的在线快照，离线更新后发布 `latest.pt`。本机已生成 `out/g2-checks/current/initial.pt`，三模型权重、Adam、计数与上述 27M 基线逐项一致，版本和训练样本数沿用上表。未启动生产训练或完整 5,000 局评估。
+
+以下是隔离的 16 维临时测试模型，各自从零开始，仅供验证代码路径，不变更正式模型代号。表内为结束时的版本、Adam 步数和累计训练样本。
+
+| 本机测试存档 | Combat | Resource | Map |
+|---|---|---|---|
+| `out/g2-checks/online64/latest.pt` | v1，48 步，3,040 PPO | v1，16 步，1,024 PPO | v1，9 步，538 计划 |
+| `out/g2-checks/online-offline/latest.pt` | v2，7 步，242 PPO 和 64 SIL | v2，4 步，63 PPO | v4，12 步，35 在线和 45 离线计划 |
+
+第一项完成 64 局在线训练。第二项将快照间隔缩至 100 步，每次固定评估和离线训练共用 3 局。两个在线批次后都完成离线更新。由最后一份在线快照恢复的两次复测产生相同的 Map 参数和 Adam 状态。手动再执行一次离线训练的存档为 `out/g2-checks/online-offline/manual/latest.pt`，Combat 和 Resource 计数不变，Map v5、16 步、累计 105 个计划。采样种子、逐局结果和指标见对应目录的 `evaluations/` 与 `metrics.jsonl`。

@@ -1,6 +1,6 @@
 # Combat、Resource 与 Map 的观测和 Tokenization
 
-v0.114.0 三策略按当前决策路由。Combat 处理出牌、回合结束和战斗中选牌，Resource 处理战斗外选牌和资源页面，Map 逐步生成完整路径。每个入口接收自己的 Observation，由各自的 Tokenizer 和 Encoder 生成策略与价值所需的上下文。三套模型各自持有可训练参数，共用词表 ID 和 Transformer Block 实现。
+v0.114.0 三策略按当前决策路由。Combat 处理出牌、回合结束和战斗中选牌，Resource 处理战斗外选牌和资源页面，Map 搜索并评估完整路径。每个入口接收自己的 Observation，由各自的 Tokenizer 和 Encoder 生成策略与价值所需的上下文。三套模型各自持有可训练参数，共用词表 ID 和 Transformer Block 实现。
 
 ## 传输帧与模型输入
 
@@ -9,7 +9,7 @@ v0.114.0 三策略按当前决策路由。Combat 处理出牌、回合结束和�
 | C# `EncodePublic` → `sts2env.protocol` → `Obs` | 格式 32 同帧写入永久资源、地图和当前决策，战斗中另含战斗实体。退出战斗后仍写玩家生物行。Python 的三个命名视图各自覆盖一部分字段，详情如卡牌附属状态、选牌提示、商店、事件和任务仍需读取原始公开行。 | 把格式 32 作为本次审计的数据来源。路由后按下表构造三个类型化观测，策略入口直接接收角色观测。线协议的列宽、历史兼容列和保留位属于解码层。 |
 | `sts2rl.policy_observation` → 角色 Tokenizer 和 Encoder | `Obs` 保留原始行号，三种角色 Observation 提取各自字段。 | 每类动态数值投影使用该模型实际声明的宽度。候选引用重映射到角色序列。 |
 | `_ActivePath.after_move` → Combat 或 Resource | 完整选中路径以节点 Token 参加实体 Attention，当前真实首跳标为相对距离 0。 | 各模型对有效路径节点编码。 |
-| `MapPolicyModel.plan`、`collate_map_steps` | 采样和 PPO 都使用已选前缀、局部路径 Transformer 与 Reverse DAG GNN。 | 分别编码真实状态、路径节点和拓扑。 |
+| `MapPolicyModel.plan`、`MapSample` | 共享一次状态编码，按真实节点索引评估完整路径。 | 仅实际采用的计划关联终局标签。 |
 
 审计入口见 [公开观测编码](../game-v0.114.0/engine/Sts2Headless/Engine/Obs/PublicObservation.cs)、[Python 公开视图](../game-v0.114.0/python/sts2env/observation.py)、[决策路由](../game-v0.114.0/python/sts2rl/decision_router.py)、[Combat 与 Resource 组批](../game-v0.114.0/python/sts2rl/entity_models.py)、[路径交接](../game-v0.114.0/python/sts2rl/routed_rollout.py) 和 [Map 策略](../game-v0.114.0/python/sts2rl/map_policy.py)。
 
@@ -63,23 +63,23 @@ Resource 的玩家状态直接取自持久资源字段。牌组记录逐实例�
 
 | 字段和基数 | 内容 ID、Context 与动态字段 | 来源 |
 | --- | --- | --- |
-| `map_state` × 1 | 角色 ID，基础数值为 `[hp, max_hp, gold, ascension, floor, potion_capacity, free_travel_uses]`。`extended_observation=true` 时加入 `hp_ratio`、`missing_hp`、`deck_size`、`upgraded_card_count`。最后一列为 `is_preplan`，先古遗物前为 1，正式选路为 0。总列数为 8 或 12。血量比例和预规划标记保留原值，缺失血量和牌组计数做 `log1p`。本 Token 作状态读出。当前幕和已公开的 Boss 用内容 Token。 | `Global`、Boss 头字段、地图规划元数据 |
+| `map_state` × 1 | 角色 ID，基础数值为 `[hp, max_hp, gold, ascension, floor, potion_capacity, free_travel_uses]`。再加入 `hp_ratio`、`missing_hp`、`deck_size`、`upgraded_card_count`、`is_preplan` 和从零开始的 `act`，共 13 列。先古预规划时 `is_preplan` 为 1。本 Token 作状态读出。当前幕和已公开的 Boss 用内容 Token。 | `Global`、Boss 头字段、地图规划元数据 |
 | `deck[]`、`relics[]`、`potions[]` | 每张永久牌的 ID、升级及当前持久附属状态，每件遗物的 ID、跨房间计数和状态，每瓶药水的 ID。数值字段同 Resource 对应持有资源行，由 Map 自己的投影编码。 | 永久资源行 |
 | `dag.nodes[]` | `node_id` 用于建图，`node_type_id` 用于 Embedding，`layer` 用于逆序 GNN。节点状态 Token 包含 `[layer, visited, selectable, current]`，`k=4`，公开任务 ID 关联节点。开局无当前节点时所有 `current` 均为假。 | `EncodeMap` |
 | `dag.edges[]` | 永久后继边，包括强制 Boss 连线。飞靴额外边由规划器结合公开的剩余次数计算。 | `MapPaths.Children` |
 | 合法首跳、最终 Boss 节点 ID 和飞靴次数 | 正式选路使用 `MAP_MOVE` 行。先古遗物前使用标为 `selectable` 的地图节点。两种规划都读取当前幕的最终 Boss 和飞靴次数。 | 格式 32 的候选行、地图区段及先古遗物头字段 |
 
-Map 的完整动作由首跳真实 ID 和完整节点类型序列组成。每一步沿合法连线更新与前缀兼容的节点集合，双 Boss 路径保留两站。局部前瞻序列按候选归组，用节点类型和相对位置编码，归组后平均池化。第一次选择使用各首跳的 GNN 向量，后续类型候选使用兼容真实节点向量的均值。GNN 依据永久拓扑编码，训练时有梯度，采样缓存按参数版本失效。
+Map g2 的一次规划记录整条真实节点 ID 路径与类型序列，双 Boss 路径保留两站。GNN 把层、列、出度和节点类型等静态信息逆向传播，输出按真实节点映射回对应 Token，与动态特征融合。采样缓存按权重版本失效，训练从拓扑重算梯度。State Transformer 保留全局及节点输出，相同类型的不同路径可以读取不同的上下文。
 
 ## 完整战略路径交接
 
-一次地图采样得到按时间顺序记录的虚拟选择，以及下一真实节点和完整路径。采样器执行 `step_map_node(next_node_id)` 后，以引擎返回的幕和当前位置确认生效。Combat 和 Resource 将选中的完整类型序列作为各自状态序列的一部分。例如选中 `[普通战斗, 商店, 精英, Boss]` 并进入普通战斗后，四个 Token 的相对距离为 `[0, 1, 2, 3]`。离开战斗后，在该房间处理奖励时仍使用同一条路径。进入最终 Boss 房间时可以只有距离 0 的 Boss Token。
+一次决策选定一条已评分的完整路径。采样器执行 `step_map_node(next_node_id)` 后，以引擎返回的幕和当前位置确认生效。Combat 和 Resource 将选中的完整类型序列作为各自状态序列的一部分。例如选中 `[普通战斗, 商店, 精英, Boss]` 并进入普通战斗后，四个 Token 的相对距离为 `[0, 1, 2, 3]`。离开战斗后，在该房间处理奖励时仍使用同一条路径。进入最终 Boss 房间时可以只有距离 0 的 Boss Token。
 
-先古遗物前的预规划直接把选中的节点类型序列交给 Resource，随后在正式地图决策用更新后的观测重新抽样。独立战斗或真实首跳与计划不匹配时，路径序列为空。真实节点 ID 保留在正式选路的计划记录中，用于确认当前位置与重建交接。Combat 和 Resource Encoder 接收节点类型和相对距离，完整路径的节点与游戏实体同层双向 Attention。各模型的位置 Embedding 覆盖引擎配置允许的最大完整路径长度。
+先古遗物前的预规划直接把选中的节点类型序列交给 Resource，随后在正式地图决策用更新后的观测重新搜索。独立战斗或真实首跳与计划不匹配时，路径序列为空。真实节点 ID 保留在正式选路的计划记录中，用于确认当前位置与重建交接。Combat 和 Resource Encoder 接收节点类型和相对距离，完整路径的节点与游戏实体同层双向 Attention。各模型的位置 Embedding 覆盖引擎配置允许的最大完整路径长度。
 
 ## Tensor Shape 与 Mask
 
-`m ∈ {c,r,m}` 对应 Combat、Resource、Map。每个批次有独立的 `B_m`、`T_m = max(本批状态 Token 数)`、`A_m = max(本批引擎候选行数)`、隐藏宽度 `D_m`。Combat 和 Resource 的 `T_m` 计入实际存在的战略路径节点。对 Map，批行对应规划步骤，`A_m` 是最大合法下一选择数。设局部路径总数为 `C`，最长局部路径为 `L`。
+`m ∈ {c,r,m}` 对应 Combat、Resource、Map。每个批次有独立的 `B_m`、`T_m = max(本批状态 Token 数)`、`A_m = max(本批引擎候选行数)`、隐藏宽度 `D_m`。Combat 和 Resource 的 `T_m` 计入实际存在的战略路径节点。对 Map，状态批行对应每个环境的一次规划。`C` 为各环境合并的本批完整候选总数，`L` 为最长候选的真实节点数。
 
 | 张量 | Shape 和 dtype | 含义 |
 | --- | --- | --- |
@@ -89,11 +89,11 @@ Map 的完整动作由首跳真实 ID 和完整节点类型序列组成。每一
 | Combat、Resource 的 `distances, position_rows` | 各 `[N_path]`，int64 | 实际路径节点的相对距离和展平 Token 位置。空路径时 `N_path=0`。 |
 | Combat、Resource 的 `action_kind, source_ref, target_ref` | 各 `[B_m,A_m]`，int64 | 动作类型、来源与目标的新 Token 位置。 |
 | Resource 的替代选项 ID、小游戏候选工具 | 分别为 `[N_alt]`、`[N_cell_actions]`，int64，另有同形状的展平候选位置 | 替代选项以内容 ID 表示。两种工具使用不同嵌入，坐标来自候选引用的格子 Token。 |
-| Map 的前缀和局部路径 | 前缀为 `[B_m, 最大前缀长]`，局部路径为 `[C,L]` | 两者都按节点类型编码，布尔掩码标出各自的有效位置。 |
-| Map 的候选所属行和局部路径所属候选 | 候选索引为 `[合法选择总数]`，路径索引为 `[C]` | 用于聚合候选内的局部上下文，再把单个候选的 logit 回写到相应规划步。 |
-| 各自的 `action_mask, logits, probabilities` | 各 `[B_m,A_m]`，bool 或 float32 | Combat 和 Resource 按引擎行排序，Map 按该步的下一位置候选排序。 |
+| Map 路径 Token、Padding Mask | `[C,L+1,D_m]`，`[C,L+1]` | 第 0 位为全局状态，后续为上下文化节点向量。掩码为真时屏蔽填充。 |
+| Map 路径 logits | `[C,3]` | 三个独立二分类头，各自用 sigmoid。 |
+| Combat、Resource 的 `action_mask, logits, probabilities` | 各 `[B_m,A_m]`，bool 或 float32 | 按引擎行排序。 |
 
-`token_valid=True` 表示真实 Token。地图局部路径分块只限制单次 Transformer 批量。有效下一选择参与同一次 masked softmax，填充位概率为 0。确定性首跳执行与单候选虚拟步的策略概率为 1。
+`token_valid=True` 表示真实状态 Token。Map 路径批大小只限制单次前向，比较路径时使用当前目标头的预测概率。
 
 ## 候选动作引用与评分
 
@@ -108,9 +108,9 @@ Tokenizer 构造 `source_instance_id → token_index` 的帧内索引，再映�
 | Resource `PICK_BUNDLE` | 把引擎的包编号解析成整包 Token 引用。包内卡始终通过所属关系参与这条候选的表示。 |
 | Resource `BUY`、`EVENT_OPTION`、`REST_OPTION` | 来源指向货架条目、事件选项或篝火选项。价格从货架条目读出。事件候选有引擎提供的提示物品时，以目标引用取其表示。 |
 | Resource `USE_POTION`、`DISCARD_POTION`、`MINIGAME_CELL` | 药水用实际持有实例。小游戏用 `(x,y)` 解析同一个棋盘格 Token，工具嵌入区分两种动作。 |
-| Map 虚拟选择和 `MAP_MOVE` | 首步按真实节点 ID 取 GNN 向量，后续按兼容真实节点取均值。各虚拟步使用前缀和该候选的合法局部前瞻，记录该步行号及概率。最终前缀是完整路径，引擎收到 `step_map_node(next_node_id)`。 |
+| Map 的 `MAP_MOVE` | 真实节点路径的第一项对应合法地图移动行。引擎收到 `step_map_node(next_node_id)`。 |
 
-Combat 和 Resource 可复用现有评分头实现，输入为动作嵌入、Attention 后的来源与目标向量，以及本模型状态读出。采样得到的原始候选行直接传给 `env.step(action_index)`。Map 的状态价值从采样前的状态读出计算。
+Combat 和 Resource 可复用现有评分头实现，输入为动作嵌入、Attention 后的来源与目标向量，以及本模型状态读出。采样得到的原始候选行直接传给 `env.step(action_index)`。Map 在完整路径上预测价值。
 
 ## 生产端提供的附加字段
 

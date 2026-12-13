@@ -1,11 +1,13 @@
 """Evaluate a three-policy checkpoint and report routed evaluation metrics."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from random import Random
 
@@ -17,10 +19,11 @@ from sts2env import ActionKind, DecisionKind, EntityVocabulary, Obs, VecEnv
 from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, ResourceModel
 from sts2rl.group_rollout import GroupRollout
-from sts2rl.map_policy import MapPolicyModel
+from sts2rl.map_policy import HEADS, MapPolicyModel
+from sts2rl.map_training import OfflinePlans, targets
 from sts2rl.routed_experiment import ExperimentConfig, _atomic_write, read_experiment
 from sts2rl.routed_rollout import (
-    EpisodeTrajectory, PolicyVersions, RolloutPolicies, RoutedRolloutCollector, StepType, policy_sampling_seeds,
+    EpisodeTrajectory, PolicyVersions, RolloutPolicies, RoutedRolloutCollector, policy_sampling_seeds,
 )
 from sts2rl.routed_trainer import RoutedPPOTrainer
 from sts2rl.terminal_reward import GameResult
@@ -37,11 +40,13 @@ def card_reward_metrics(groups: Sequence[GroupRollout], vocab: EntityVocabulary)
     return reward_cards((episode for group in groups for episode in group.batch.episodes), vocab)
 
 
-def reward_cards(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary) -> dict:
-    offered = Counter()
-    picked = Counter()
-    alternatives = Counter()
-    for episode in episodes:
+class _Cards:
+    def __init__(self):
+        self.offered = Counter()
+        self.picked = Counter()
+        self.alternatives = Counter()
+
+    def add(self, episode, vocab):
         for step in episode.steps:
             obs = step.observation
             if obs.decision != DecisionKind.CARD_REWARD:
@@ -53,21 +58,30 @@ def reward_cards(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary)
                 if action.kind == ActionKind.PICK_CARD_REWARD:
                     content_id = obs.entity(action.source).content_id if action.source is not None else action.content_id
                     cards[action.action_index] = vocab.key_for(content_id or vocab.UNKNOWN)
-            offered.update(set(cards.values()))
+            self.offered.update(set(cards.values()))
             choice = actions[step.action_index]
             if choice.kind == ActionKind.PICK_CARD_REWARD:
-                picked[cards[step.action_index]] += 1
+                self.picked[cards[step.action_index]] += 1
             else:
-                alternatives[vocab.key_for(choice.content_id)] += 1
-    total_picked = picked.total()
-    decisions = total_picked + alternatives.total()
-    return {"decisions": decisions, "picked": total_picked, "pick_rate": total_picked / decisions if decisions else None,
-            "alternatives": dict(sorted(alternatives.items())),
-            "cards": {key: {"offered": count, "picked": picked[key], "pick_rate": picked[key] / count}
-                      for key, count in sorted(offered.items())}}
+                self.alternatives[vocab.key_for(choice.content_id)] += 1
+
+    def report(self):
+        total_picked = self.picked.total()
+        decisions = total_picked + self.alternatives.total()
+        return {"decisions": decisions, "picked": total_picked, "pick_rate": total_picked / decisions if decisions else None,
+                "alternatives": dict(sorted(self.alternatives.items())),
+                "cards": {key: {"offered": count, "picked": self.picked[key], "pick_rate": self.picked[key] / count}
+                          for key, count in sorted(self.offered.items())}}
 
 
-def floor_pass_rates(finals: Sequence[Obs]) -> dict:
+def reward_cards(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary) -> dict:
+    metrics = _Cards()
+    for episode in episodes:
+        metrics.add(episode, vocab)
+    return metrics.report()
+
+
+def floor_pass_rates(finals: Sequence[Obs | _Final]) -> dict:
     exits = Counter(obs.floor for obs in finals)
     wins = Counter(obs.floor for obs in finals if obs.victory)
     reached = len(finals) - sum(count for floor, count in exits.items() if floor < 1)
@@ -80,13 +94,15 @@ def floor_pass_rates(finals: Sequence[Obs]) -> dict:
     return rates
 
 
-def resource_choices(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary) -> dict:
-    offered, chosen, forced = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
-    decisions, multi_option = Counter(), Counter()
-    for episode in episodes:
+class _Resources:
+    def __init__(self):
+        self.offered, self.chosen, self.forced = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
+        self.decisions, self.multi_option = Counter(), Counter()
+
+    def add(self, episode, vocab):
         for step in episode.steps:
             obs = step.observation
-            if (step.step_type != StepType.ENVIRONMENT or step.model != ModelRole.RESOURCE
+            if (step.model != ModelRole.RESOURCE
                     or obs.decision == DecisionKind.CARD_REWARD):
                 continue
             keys = []
@@ -99,63 +115,137 @@ def resource_choices(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabul
                 keys.append(f"{action.kind.name}:{detail}")
             context = obs.decision.name
             choice = keys[step.action_index]
-            decisions[context] += 1
-            multi_option[context] += len(keys) > 1
-            offered[context].update(set(keys))
-            chosen[context][choice] += 1
+            self.decisions[context] += 1
+            self.multi_option[context] += len(keys) > 1
+            self.offered[context].update(set(keys))
+            self.chosen[context][choice] += 1
             if len(keys) == 1:
-                forced[context][choice] += 1
-    return {context: {"decisions": decisions[context], "multi_option_decisions": multi_option[context],
-                      "options": {key: {"offered": count, "chosen": chosen[context][key],
-                                        "forced": forced[context][key], "choice_rate": chosen[context][key] / count}
-                                  for key, count in sorted(options.items())}}
-            for context, options in sorted(offered.items())}
+                self.forced[context][choice] += 1
+
+    def report(self):
+        return {context: {"decisions": self.decisions[context], "multi_option_decisions": self.multi_option[context],
+                          "options": {key: {"offered": count, "chosen": self.chosen[context][key],
+                                            "forced": self.forced[context][key], "choice_rate": self.chosen[context][key] / count}
+                                      for key, count in sorted(options.items())}}
+                for context, options in sorted(self.offered.items())}
+
+
+def resource_choices(episodes: Iterable[EpisodeTrajectory], vocab: EntityVocabulary) -> dict:
+    metrics = _Resources()
+    for episode in episodes:
+        metrics.add(episode, vocab)
+    return metrics.report()
+
+
+class _MapMetrics:
+    def __init__(self):
+        """Per adopted plan, using the same applicability masks as supervised training."""
+        self.plans = self.paths = self.ancient = 0
+        self.totals = [[0, 0., 0., 0.] for _ in HEADS]
+
+    def add(self, episode):
+        final = episode.final_observation
+        for plan in episode.map_plans:
+            self.plans += 1
+            self.paths += plan.evaluated
+            self.ancient += plan.state.ancient
+            outcomes, valid = targets(plan.state.act, final.act, final.victory)
+            for i, (label, active) in enumerate(zip(outcomes, valid)):
+                if active:
+                    p = plan.probabilities[i]
+                    row = self.totals[i]
+                    row[0] += 1
+                    row[1] += p
+                    row[2] += label
+                    row[3] += (p - label) ** 2
+
+    def report(self):
+        heads = {name: {"count": n, "mean_probability": prob/n if n else None,
+                        "positive_rate": pos/n if n else None, "brier": error/n if n else None}
+                 for name, (n, prob, pos, error) in zip(HEADS, self.totals)}
+        return {"decisions": self.plans, "ancient": self.ancient, "evaluated_paths": self.paths,
+                "paths_per_decision": self.paths/self.plans if self.plans else None, "heads": heads}
+
+
+def map_metrics(episodes: Sequence[EpisodeTrajectory]) -> dict:
+    metrics = _MapMetrics()
+    for episode in episodes:
+        metrics.add(episode)
+    return metrics.report()
+
+
+@dataclass(frozen=True, slots=True)
+class _Final:
+    floor: int
+    act: int
+    victory: bool
+    act2_combat_wins: int
+    act2_boss_health_at_loss: tuple[int, int] | None
 
 
 def evaluate(config: ExperimentConfig, collector: RoutedRolloutCollector, trainer: RoutedPPOTrainer,
-             vocab: EntityVocabulary | None = None) -> dict:
-    return evaluate_policies(config, collector, trainer.policies, vocab)
+             vocab: EntityVocabulary | None = None, *, plans: OfflinePlans | None = None) -> dict:
+    return evaluate_policies(config, collector, trainer.policies, vocab, plans=plans)
 
 
 def evaluate_policies(config: ExperimentConfig, collector: RoutedRolloutCollector, policies: RolloutPolicies,
-                      vocab: EntityVocabulary | None = None) -> dict:
+                      vocab: EntityVocabulary | None = None, *, plans: OfflinePlans | None = None) -> dict:
     game, spec = config.game, config.evaluation
     rng = Random(spec.seed)
     ascension = game.ascension if spec.ascension is None else spec.ascension
     requests = [{"mode": "run", "character": game.character, "ascension": ascension,
                  "game_mode": game.mode, "seed": seed, "labels": vocab is not None} for seed in seeds(rng, spec.episodes)]
     policy_seeds = policy_sampling_seeds(spec.episodes, rng.getrandbits(32))
-    rollout = collector.collect(requests, policies, policy_seeds=policy_seeds)
-    completed = [episode for episode in rollout.episodes
-                 if episode.termination == "game_over" and episode.final_observation is not None]
-    finals = [episode.final_observation for episode in completed]
+    # Only retain scalar outcomes and aggregate counts after processing a game.
+    finals = []
+    cards, resources, mapping = _Cards(), _Resources(), _MapMetrics()
+    details = [None] * len(requests)
+    hp_limit = config.reward.max_act2_boss_remaining_hp_ratio
+
+    def consume(index: int, episode: EpisodeTrajectory):
+        final = episode.final_observation
+        health = final.act2_boss_health_at_loss if hp_limit is not None and final is not None else None
+        if vocab is not None:
+            cards.add(episode, vocab)
+            resources.add(episode, vocab)
+            details[index] = {"seed": requests[index]["seed"], "policy_seed": policy_seeds[index],
+                              "termination": episode.termination, "error": episode.error,
+                              "final_floor": final.floor if final is not None else None,
+                              "act": final.act if final is not None else None,
+                              "victory": final.victory if final is not None else None,
+                              "act2_combat_wins": episode.act2_combat_wins,
+                              "card_reward_pick_to_skip_probability": episode.card_reward_pick_to_skip_probability}
+            if hp_limit is not None:
+                details[index]["act2_boss_health_at_loss"] = health
+        if episode.termination != "game_over" or final is None or not final.done or final.stuck:
+            return
+        finals.append(_Final(final.floor, final.act, final.victory, episode.act2_combat_wins, health))
+        mapping.add(episode)
+        if plans is not None:
+            plans.add_episode(episode, index)
+            if len(finals) % 100 == 0:
+                print(f"Map sampling {len(finals)}/{spec.episodes}, {len(plans)} plans", file=sys.stderr, flush=True)
+
+    collector.collect(requests, policies, policy_seeds=policy_seeds, evaluation_sink=consume)
+    if plans is not None:
+        plans.order_by_seed()
     complete = len(finals) == spec.episodes
     result = {"versions": asdict(policies.versions), "complete": len(finals), "requested": spec.episodes,
             "ascension": ascension, "win_rate": sum(obs.victory for obs in finals) / len(finals) if complete else None,
             "act1_clear_rate": sum(obs.act >= 1 or obs.victory for obs in finals) / len(finals) if complete else None,
             "act3_reach_rate": sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals) if complete else None,
             "act2_clear_rate": sum(obs.act >= 2 or obs.victory for obs in finals) / len(finals) if complete else None,
-            "act2_three_win_rate": sum(episode.act2_combat_wins >= 3 for episode in completed) / len(finals)
+            "act2_three_win_rate": sum(episode.act2_combat_wins >= 3 for episode in finals) / len(finals)
             if complete else None,
             "floor_distribution": dict(Counter(obs.floor for obs in finals)),
             "floor_pass_rates": floor_pass_rates(finals),
-            "interactions": collector.profile.interactions}
+            "interactions": collector.profile.interactions,
+            "map_value": mapping.report()}
     if config.rollout.options(config.runtime.bf16).card_reward_skip_enabled:
         result.update(card_reward_picks_eligible_for_skip=collector.profile.card_reward_picks_eligible_for_skip,
                       card_reward_forced_skips=collector.profile.card_reward_forced_skips)
     if vocab is not None:
-        result.update(card_rewards=reward_cards(rollout.episodes, vocab),
-                      resource_choices=resource_choices(rollout.episodes, vocab),
-                      episodes=[{"seed": request["seed"], "policy_seed": policy_seed,
-                                 "termination": episode.termination, "error": episode.error,
-                                 "final_floor": final.floor if final is not None else None,
-                                 "act": final.act if final is not None else None,
-                                 "victory": final.victory if final is not None else None,
-                                 "act2_combat_wins": episode.act2_combat_wins,
-                                 "card_reward_pick_to_skip_probability": episode.card_reward_pick_to_skip_probability}
-                                for request, policy_seed, episode in zip(requests, policy_seeds, rollout.episodes, strict=True)
-                                for final in (episode.final_observation,)])
-    hp_limit = config.reward.max_act2_boss_remaining_hp_ratio
+        result.update(card_rewards=cards.report(), resource_choices=resources.report(), episodes=details)
     if hp_limit is not None:
         health = [obs.act2_boss_health_at_loss for obs in finals]
         gated = [GameResult(obs.floor, obs.victory, act2_cleared=obs.act >= 2, act2_boss_health=boss)
@@ -163,11 +253,21 @@ def evaluate_policies(config: ExperimentConfig, collector: RoutedRolloutCollecto
         result.update(act2_boss_hp_gate_pass_rate=sum(row.reaches_act2_boss_hp_ratio(hp_limit) for row in gated) / len(finals)
                       if complete else None,
                       act2_boss_hp_losses_recorded=sum(boss is not None for boss in health))
-        if vocab is not None:
-            for entry, episode in zip(result["episodes"], rollout.episodes, strict=True):
-                final = episode.final_observation
-                entry["act2_boss_health_at_loss"] = final.act2_boss_health_at_loss if final is not None else None
     return result
+
+
+@torch.inference_mode()
+def combat_action_probabilities(model: CombatModel, frames: Sequence[Obs],
+                                paths: Sequence[tuple[int, ...]] | None = None) -> list[list[float]]:
+    """Score matched combat frames without sampling. Combat practice has no map path."""
+    from sts2rl.entity_models import collate_entity_observations
+
+    if model.training:
+        raise ValueError("Use an evaluation-mode combat model")
+    batch = collate_entity_observations(frames, device=next(model.parameters()).device, paths=paths)
+    logits, _ = model.score(batch)
+    probabilities = logits.float().softmax(-1).cpu()
+    return [row[:frame.num_actions].tolist() for row, frame in zip(probabilities, frames, strict=True)]
 
 
 def main() -> int:

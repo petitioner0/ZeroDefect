@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import sys
+import tomllib
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import asdict, replace
@@ -21,9 +22,11 @@ from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, ResourceModel, ResourceModelConfig
 from sts2rl.group_rollout import GroupRolloutCollector
 from sts2rl.map_policy import MapPolicyModel
+from sts2rl.map_training import OfflinePlans
 from sts2rl.plateau import PlateauSchedule
 from sts2rl.routed_checkpoint import RoutedCheckpointStore, resolve_checkpoints
-from sts2rl.routed_experiment import ExperimentConfig, ExperimentProgress, read_experiment, restore_experiment, save_experiment
+from sts2rl.routed_experiment import (ExperimentConfig, ExperimentProgress, read_experiment,
+                                       reset_map_state, restore_experiment, save_experiment)
 from sts2rl.routed_rollout import RoutedRolloutCollector
 from sts2rl.routed_trainer import RoutedPPOConfig, RoutedPPOTrainer
 from sts2rl.terminal_reward import TerminalRewardConfig
@@ -65,6 +68,8 @@ def main() -> None:
     stop.add_argument("--iterations", type=int, help="Number of additional training rounds")
     stop.add_argument("--target-training-steps", type=int,
                       help="Stop after a complete round reaches this cumulative training environment step count")
+    stop.add_argument("--map-offline", action="store_true",
+                      help="Run one fixed evaluation, train Map on those plans, save latest and exit")
     stop.add_argument("--initialize-only", action="store_true",
                       help="Save the initial checkpoint on CPU without running rollouts or PPO")
     parser.add_argument("--config", type=Path, help="Unified experiment TOML")
@@ -97,7 +102,34 @@ def main() -> None:
     parser.add_argument("--resource-only", action="store_true", help="Freeze Combat and Map, including Combat SIL")
     parser.add_argument("--reinitialize-resource", action="store_true",
                         help="Start Resource with fresh weights and optimizer when resuming")
+    parser.add_argument("--reinitialize-map", action="store_true",
+                        help="Import Combat and Resource from a checkpoint, initialize Map g2 from scratch")
+    parser.add_argument("--map-config", type=Path, help="Override [models.map] and [map_training] for a new Map")
+    parser.add_argument("--freeze-map", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--joint", action="store_true", help="Unfreeze Combat and Resource on resume")
+    parser.add_argument("--map-only", action="store_true", help="Freeze Combat and Resource, train Map g2")
+    parser.add_argument("--map-offline-episodes", type=int, help="Fixed evaluation and offline sample size (5000)")
+    parser.add_argument("--map-offline-epochs", type=int, help="Passes over this fixed collection (1)")
+    parser.add_argument("--map-offline-after-snapshot", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
+    if args.map_offline and (args.freeze_map or args.resource_only or args.reinitialize_resource):
+        parser.error("--map-offline updates Map only")
+    if any(n is not None and n < 1 for n in (args.map_offline_episodes, args.map_offline_epochs)):
+        parser.error("Map offline episodes and epochs must be positive")
+    if args.reinitialize_map:
+        if not args.resume or not (args.checkpoint_dir or args.output):
+            parser.error("--reinitialize-map needs --resume and a new --checkpoint-dir or --output")
+        if args.reinitialize_resource:
+            parser.error("Map migration retains the existing Resource model")
+        destination = args.output or args.checkpoint_dir / ("initial.pt" if args.initialize_only else "latest.pt")
+        if destination.exists() or (args.checkpoint_dir and args.checkpoint_dir.resolve() == args.resume.resolve().parent):
+            parser.error("Choose a new destination for the Map g2 branch")
+    if args.map_config and args.resume and not args.reinitialize_map:
+        parser.error("--map-config only applies to new planners")
+    if (sum((args.map_only, args.resource_only, args.joint)) > 1 or (args.map_only and args.freeze_map)
+            or (args.resource_only and args.freeze_map is False)):
+        parser.error("Conflicting frozen roles")
+
     if args.iterations is not None and args.iterations < 1:
         parser.error("--iterations 必须为正数")
     if args.target_training_steps is not None and args.target_training_steps < 1:
@@ -116,9 +148,24 @@ def main() -> None:
     if args.config and args.ppo_config:
         parser.error("使用 --config 时在同一份 TOML 内设置 PPO")
 
-    state = read_experiment(args.resume) if args.resume else None
+    state = read_experiment(args.resume, migrate_map=args.reinitialize_map) if args.resume else None
     config = (ExperimentConfig.from_dict(state["experiment_config"]) if state else
               ExperimentConfig.from_toml(args.config) if args.config else ExperimentConfig())
+    if args.reinitialize_map:
+        defaults = ExperimentConfig()
+        config = replace(config, models=replace(config.models, map=defaults.models.map),
+                         map_training=replace(defaults.map_training, move_discount=config.map_training.move_discount),
+                         checkpoint=replace(config.checkpoint, directory=None, latest_path=None, backup_dir="backups",
+                                            snapshot_dir="snapshots", best_dir=".", milestone_dir="milestones"))
+    if args.map_config:
+        with args.map_config.open("rb") as f:
+            settings = tomllib.load(f)
+        config = replace(config, models=replace(config.models, map=replace(config.models.map, **settings.get("models", {}).get("map", {}))),
+                         map_training=replace(config.map_training, **settings.get("map_training", {})))
+    offline_overrides = {name: getattr(args, "map_" + name)
+                         for name in ("offline_episodes", "offline_epochs", "offline_after_snapshot")
+                         if getattr(args, "map_" + name) is not None}
+    config = replace(config, map_training=replace(config.map_training, **offline_overrides))
     try:
         checkpoint_config = resolve_checkpoints(config.checkpoint, directory=args.checkpoint_dir,
                                                 output=args.output, resume=args.resume)
@@ -167,7 +214,23 @@ def main() -> None:
     schedule = PlateauSchedule(config.schedule, config.rollout.groups_per_iteration)
     progress = ExperimentProgress()
     rollout_options = config.rollout.options(config.runtime.bf16)
-    frozen_roles = frozenset((ModelRole.COMBAT, ModelRole.MAP)) if args.resource_only else frozenset()
+    frozen_roles = {ModelRole(role) for role in state.get("frozen_roles", ())} if state else set()
+    if args.resource_only:
+        frozen_roles = {ModelRole.COMBAT, ModelRole.MAP}
+    elif args.map_only:
+        frozen_roles = {ModelRole.COMBAT, ModelRole.RESOURCE}
+    else:
+        if args.joint:
+            frozen_roles.clear()
+        freeze_map = config.map_training.frozen if args.freeze_map is None else args.freeze_map
+        if freeze_map:
+            frozen_roles.add(ModelRole.MAP)
+        else:
+            frozen_roles.discard(ModelRole.MAP)
+    if args.map_offline and ModelRole.MAP in frozen_roles:
+        parser.error("Map is frozen in this checkpoint. Pass --no-freeze-map to enable offline training")
+    config = replace(config, map_training=replace(config.map_training, frozen=ModelRole.MAP in frozen_roles))
+    frozen_roles = frozenset(frozen_roles)
     if args.log:
         args.log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -184,12 +247,14 @@ def main() -> None:
         model_list = (CombatModel(config.models.combat).to(device), ResourceModel(config.models.resource).to(device),
                       MapPolicyModel(vocab, config.models.map).to(device))
         parameters = {role.value: sum(p.numel() for p in model.parameters()) for role, model in zip(ModelRole, model_list)}
-        trainer = RoutedPPOTrainer(*model_list, config=config.ppo, seed=rng.getrandbits(32),
+        trainer = RoutedPPOTrainer(*model_list, config=config.ppo, map_training=config.map_training, seed=rng.getrandbits(32),
                                    map_rollout_device=map_rollout_device, map_cuda_graphs=map_cuda_graphs,
                                    bf16=config.runtime.bf16, frozen_roles=frozen_roles)
         if state:
-            if args.resource_only:
-                state["frozen_roles"] = sorted(role.value for role in frozen_roles)
+            if args.reinitialize_map:
+                reset_map_state(state, trainer)
+            state["frozen_roles"] = sorted(role.value for role in frozen_roles)
+            state["map_training"].update(offline_overrides, frozen=config.map_training.frozen)
             if args.reinitialize_resource:
                 fresh = trainer.state_dict()
                 for key in ("models", "model_configs", "optimizers", "optimizer_steps", "rng", "versions"):
@@ -234,30 +299,60 @@ def main() -> None:
             nonlocal config
             started, cpu_started = perf_counter(), process_time()
             threshold = progress.evaluation_step_threshold
-            result = evaluate(config, evaluator, trainer, vocab if threshold is not None else None)
-            elapsed, cpu_elapsed = perf_counter() - started, process_time() - cpu_started
-            if threshold is not None:
-                if result["complete"] != result["requested"]:
-                    raise RuntimeError(f"{threshold:,} 步评估只完成 {result['complete']}/{result['requested']} 局")
-                result.update(threshold_training_interactions=threshold,
-                              training_interactions=trainer.environment_interactions,
-                              iteration=trainer.training_step, elapsed_seconds=elapsed)
-                gate_threshold = config.evaluation.reward_gate_threshold
-                act2_clear_threshold = config.evaluation.act2_clear_gate_threshold
-                if gate_threshold is not None or act2_clear_threshold is not None:
-                    reward = advance_reward_gate(config.reward, result, gate_threshold,
-                                                 act2_clear_threshold=act2_clear_threshold)
-                    result.update(reward_gate_before=config.reward.gate(), reward_gate_after=reward.gate())
-                    config = replace(config, reward=reward)
-                    collector.reward_config = reward
-                    checkpoints.config = config
-            if device.type == "cuda":
-                progress.gpu_hours += elapsed / 3600
-            checkpoints.save_evaluation(result)
-            return result, elapsed, cpu_elapsed
+            snapshot_eval = (threshold is not None and threshold > 0
+                             and threshold % config.checkpoint.snapshot_interval_steps == 0)
+            fixed = args.map_offline or (snapshot_eval and config.map_training.offline_after_snapshot)
+            offline = fixed and ModelRole.MAP not in trainer.frozen_roles
+            spec = replace(config.evaluation, episodes=config.map_training.offline_episodes) if fixed else config.evaluation
+            versions = trainer.policies.versions
+            root = Path(config.checkpoint.directory)
+            root.mkdir(parents=True, exist_ok=True)
+            with (OfflinePlans(versions.map, root) if offline else nullcontext()) as plans:
+                result = evaluate(replace(config, evaluation=spec), evaluator, trainer,
+                                  vocab if fixed or threshold is not None else None, plans=plans)
+                elapsed = perf_counter() - started
+                if threshold is not None or fixed:
+                    if result["complete"] != result["requested"]:
+                        raise RuntimeError(f"评估只完成 {result['complete']}/{result['requested']} 局，未更新 Map")
+                    result.update(threshold_training_interactions=threshold,
+                                  training_interactions=trainer.environment_interactions,
+                                  iteration=trainer.training_step, elapsed_seconds=elapsed)
+                    gate_threshold = config.evaluation.reward_gate_threshold
+                    act2_clear_threshold = config.evaluation.act2_clear_gate_threshold
+                    if threshold is not None and (gate_threshold is not None or act2_clear_threshold is not None):
+                        reward = advance_reward_gate(config.reward, result, gate_threshold,
+                                                     act2_clear_threshold=act2_clear_threshold)
+                        result.update(reward_gate_before=config.reward.gate(), reward_gate_after=reward.gate())
+                        config = replace(config, reward=reward)
+                        collector.reward_config = reward
+                        checkpoints.config = config
+                if device.type == "cuda":
+                    progress.gpu_hours += elapsed / 3600
+                checkpoints.save_evaluation(result, offline=offline)
+                if offline:
+                    fit_started = perf_counter()
+                    stats = trainer.train_map_offline(plans, versions)
+                    fit_seconds = perf_counter() - fit_started
+                    if device.type == "cuda":
+                        progress.gpu_hours += fit_seconds / 3600
+                    report = {"threshold": threshold, "episodes": spec.episodes, "source_versions": asdict(versions),
+                              "versions": asdict(trainer.policies.versions), "training_seconds": fit_seconds,
+                              "optimizer_steps": trainer._optimizer_steps[ModelRole.MAP],
+                              "cumulative_samples": trainer.map_samples, **asdict(stats)}
+                    checkpoints.save_map_offline(report)
+                    print(json.dumps({"map_offline": report}, allow_nan=False), file=sys.stderr, flush=True)
+            return progress.last_evaluation, perf_counter() - started, process_time() - cpu_started
 
-        if progress.evaluation_pending:
-            run_evaluation()
+        if args.map_offline or progress.evaluation_pending:
+            evaluation, _, _ = run_evaluation()
+            if args.map_offline:
+                line = json.dumps({"iteration": trainer.training_step, "evaluation": evaluation,
+                                   "map_offline": progress.last_map_offline}, allow_nan=False)
+                print(line, flush=True)
+                if args.log:
+                    with args.log.open("a", encoding="utf-8") as file:
+                        file.write(line + "\n")
+                return
         iterations = range(args.iterations) if args.iterations is not None else count()
         for _ in iterations:
             if args.target_training_steps is not None and trainer.environment_interactions >= args.target_training_steps:
@@ -286,6 +381,7 @@ def main() -> None:
                 progress.gpu_hours += elapsed / 3600
             checkpoints.save_iteration(previous_steps)
             evaluation = None
+            offline_before = progress.last_map_offline
             if progress.evaluation_pending:
                 evaluation, evaluation_elapsed, evaluation_cpu_elapsed = run_evaluation()
                 elapsed += evaluation_elapsed
@@ -305,7 +401,9 @@ def main() -> None:
                     "training_act2_boss_hp_gate_passed": sum(row.reaches_act2_boss_hp_ratio(hp_limit) for row in outcomes),
                 }
 
-            line = json.dumps({"iteration": trainer.training_step, "versions": asdict(result.versions),
+            line = json.dumps({"iteration": trainer.training_step, "versions": asdict(trainer.policies.versions),
+                               "online_versions": asdict(result.versions), "map_samples": trainer.map_samples,
+                               "map_offline": progress.last_map_offline if progress.last_map_offline is not offline_before else None,
                                "frozen_roles": sorted(role.value for role in trainer.frozen_roles),
                                "training_interactions": trainer.environment_interactions,
                                "environment_interactions": trainer.environment_interactions + progress.evaluation_interactions,

@@ -16,29 +16,57 @@
 
 用 `--initialize-only --resume <源检查点> --checkpoint-dir <新目录> --resource-only --reinitialize-resource` 可在 CPU 上从头初始化 Resource，继承 Combat 和 Map，保存为新目录的 `initial.pt`。这一模式直接从仓库词表验证检查点，跳过游戏采样与 PPO。后续从该文件恢复时沿用保存的训练配置，轮次存档写入 `latest.pt`。
 
+### Map g2 初始化与独立训练
+
+格式 2 的 Map g1 检查点只用于显式迁移。以下命令以原始 27M 备份为输入，使用独立的新目录。第一条只初始化和保存，不运行环境。第二条手动执行一次固定采样和离线 Map 训练。第三条恢复联合更新。
+
+```powershell
+$train = 'game-v0.114.0/python/train_routed.py'
+.\.venv\Scripts\python.exe -X utf8 -I $train --resume out/checkpoints/remote-fallback.pt --reinitialize-map --initialize-only --checkpoint-dir out/g2
+.\.venv\Scripts\python.exe -X utf8 -I $train --resume out/g2/initial.pt --map-offline --log out/g2/metrics.jsonl
+.\.venv\Scripts\python.exe -X utf8 -I $train --resume out/g2/latest.pt --joint --no-freeze-map --iterations 1 --log out/g2/metrics.jsonl
+```
+
+`--reinitialize-map` 继承 Combat 和 Resource 模型、Adam、采样版本、随机数与调度状态，保留累计真实交互和轮次。Map 重置为版本 0、Adam 0 步、0 个监督样本。旧策略的待评估状态、最近评估与最佳胜率基线清空。初始化时可用 `--map-config <TOML>` 单独覆盖 `[models.map]` 和 `[map_training]`。普通恢复使用格式 3。读取早期 g2 存档时保留模型、Adam 和累计训练样本数，丢弃旧 Map 回放数据。
+
+`--freeze-map` 冻结 Map 的在线和离线更新，仍提供路径。`--no-freeze-map` 解冻。`--map-only` 冻结 Combat、Resource 及 SIL，`--joint` 解除两个 PPO 模型的冻结。冻结状态随存档恢复。`--learning-rate map=0.0001` 可独立设置 Map Adam 学习率，Map 不参与 PPO Plateau 调度。
+
+### 在线批次与每百万步离线训练
+
+1. 每轮默认采 4 组 × 16 局。Combat 和 Resource 照常更新。Map 仅使用这 64 局采用的计划，随机打乱并遍历一次，保留末尾不足 64 个计划的小批。
+2. 当轮跨过 `checkpoint.snapshot_interval_steps`（默认 1,000,000）时，先保存 `snapshots/snapshot-<阈值>.pt` 与 `latest.pt`。快照含三模型、各自的 Adam 和待评估标记。以实际轮末交互数为准。
+3. 固定三模型，按 `evaluation.seed` 和 `evaluation.ascension` 采 5,000 局。每局有独立的游戏种子和策略种子，各百万步使用同一组种子。写入 `evaluations/evaluation-<阈值>.json`，最佳模型及里程碑使用本次参评权重。与其他评估周期重合时只采一次，旧配置的 128 局由这批固定评估替代。
+4. 收齐真实终局后，把同一批被采用的计划交给 Map 单独监督训练。默认遍历一遍。固定评估只计一次评估交互，不增加在线步数、PPO 轮数或 SIL 年龄。逐局汇总指标，Map 临时数据在本次离线阶段结束后释放。
+5. 用更新后的 Map 写入 `latest.pt`，继续在线联合训练。原始整数 M 快照不覆盖。从该快照或离线处理未完成的 `latest.pt` 恢复会重新执行固定采样与离线更新。已完成的 `latest.pt` 从下一轮继续。训练目标刚好落在快照边界时，先完成离线阶段再退出。
+
+`--map-offline` 单独执行一次固定评估和 Map 更新后退出。`--map-offline-episodes N` 和 `--map-offline-epochs N` 分别设置固定局数和离线遍历轮数。`--no-map-offline-after-snapshot` 可关闭快照触发的联合评估和离线训练，单独配置的普通评估仍执行。`--freeze-map` 保留固定评估，跳过 Map 更新。`--map-only` 在在线模式下仅冻结两个 PPO 模型。
+
+固定评估的种子也用于训练 Map。检查对新地图的泛化表现时，使用独立评估入口并指定其他 `--seed`。
+
 ### 建议初始配置
 
 默认每轮采样 4 个不同的游戏 Seed，每个 Seed 采满 16 条完整轨迹。所有轨迹共用采样环境池，环境完成一局后继续领取下一局。每组单独计算终局排名，随后合并 64 条轨迹执行一轮 PPO 更新。`envs` 独立控制并行环境数，默认值为 4。
 
-示例配置固定游戏版本、角色和随机种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat 和 Resource 的默认学习率为 `3e-4`，Map 为 `1e-4`。示例在 A0 训练，每 5 轮用更新后发布的策略跑 20 局独立 A10 评估。评估难度、周期和局数由 `[evaluation]` 控制。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
+示例配置固定游戏版本、角色和随机种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat 和 Resource 的默认学习率为 `3e-4`，Map 为 `1e-4`。示例在 A0 训练，每百万步固定评估和 Map 离线采样使用 A10。恢复已有检查点沿用其评估难度。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
 
 | TOML 段 | 配置 |
 | --- | --- |
 | `[game]` | `version`、`character`、`ascension`、`mode`。 |
-| `[models.combat]`、`[models.resource]`、`[models.map]` | 模型规模，Map 的 `lookahead_depth`、`use_gnn` 与 `topology_cache_size`。`[models]` 的 `strategic_path_conditioning` 控制 Combat / Resource 的路线条件，也可分别覆盖。 |
+| `[models.combat]`、`[models.resource]`、`[models.map]` | 模型规模，Map 的 `search_budget`（每决策最多 64 条完整路径）、`search_batch_size`（每环境每轮 16 条）、`path_batch_size`（合批前向上限 512）、`exploration`（UCT 系数）、`objective`（`current_act` 或 `victory`）与 `topology_cache_size`。`[models]` 的 `strategic_path_conditioning` 控制 Combat / Resource 的路线条件，也可分别覆盖。 |
 | `[rollout]` | `envs`、`group_size`、`groups_per_iteration`、`infer_wait_ms`、`max_inference_batch`、`compact_observations`。 |
-| `[ppo]` | 规划折扣 `gamma_plan=1`、规划 GAE `lambda_plan=1`，以及 `virtual_*` 和 `environment_*` 策略、价值损失权重，权重默认均为 1。 |
-| `[ppo.defaults]`、`[ppo.combat]`、`[ppo.resource]`、`[ppo.map]` | 每个模型的 PPO 超参数，包括 `gamma_env` 和 `lambda_env`。旧键 `gamma` 和 `gae_lambda` 仍可读取。 |
+| `[map_training]` | `learning_rate`、`batch_size`（每小批计划数）、`offline_after_snapshot`、`offline_episodes`、`offline_epochs`、`max_grad_norm`、`frozen`、`move_discount`（其他模型折叠地图移动时的折扣）。 |
+| `[ppo]` | `environment_policy_loss_weight` 与 `environment_value_loss_weight`，默认均为 1。 |
+| `[ppo.defaults]`、`[ppo.combat]`、`[ppo.resource]` | Combat 和 Resource 的 PPO 参数，包括 `gamma_env` 和 `lambda_env`。 |
 | `[reward]`、`[sil]` | Alpha、可选二元切换阈值，Combat SIL 的 `enable`、回放容量、批大小、年龄与清空间隔。 |
 | `[schedule]`、`[schedule.defaults]`、`[schedule.combat]` 等 | 自动调度暂停、Group 数上限和每个模型的 Plateau 指标与门槛。 |
 | `[runtime]`、`[evaluation]` | 设备、BF16、线程、随机种子，以及独立评估的难度、间隔、局数和固定 Seed。 |
 | `[checkpoint]` | 保存根目录、各类检查点路径、归档周期与能力门槛。 |
 
-三模型默认使用 FP32。恢复以 BF16 保存的检查点时，传 `--no-bf16` 可切回 FP32。显式启用 BF16 时，三模型的采样、评估、PPO 和 Combat SIL 前向使用 autocast，行为对数概率、PPO 比率、KL、熵、价值损失、权重和 Adam 状态使用 FP32。启用 BF16 的 CUDA 设备需要支持原生 BF16。
+三模型默认使用 FP32。恢复以 BF16 保存的检查点时，传 `--no-bf16` 可切回 FP32。显式启用 BF16 时，三模型的采样、评估、PPO、Map 监督更新和 Combat SIL 前向使用 autocast，行为对数概率、PPO 比率、KL、熵、价值损失、权重和 Adam 状态使用 FP32。启用 BF16 的 CUDA 设备需要支持原生 BF16。
 
-`--map-rollout-device cpu` 将 Map 的冻结采样策略放在 CPU。Combat、Resource 和三个模型的 PPO 更新继续使用 `[runtime] device`。也可在 TOML 中设置 `map_rollout_device`。
+`--map-rollout-device cpu` 将 Map 的冻结采样策略放在 CPU。Combat、Resource 的 PPO 更新和 Map 的监督更新继续使用 `[runtime] device`。也可在 TOML 中设置 `map_rollout_device`。
 
-`--map-cuda-graphs` 为 CUDA 上的 Map 采样按路径批大小和长度分桶，启用 Path Transformer 的固定形状回放。GPU 保存各环境的路径前缀张量，可达集合和逐环境随机抽样仍在主机端推进。可用 `--no-map-cuda-graphs` 覆盖检查点中的设置。
+`--map-cuda-graphs` 为 CUDA 上的 Map 采样按路径批大小和长度分桶，启用 Path Transformer 的固定形状回放。主机端按真实节点前缀执行 UCT，GPU 对不同环境的完整路径合批评分。可用 `--no-map-cuda-graphs` 覆盖检查点中的设置。
 
 `[rollout] card_reward_pick_to_skip_probability` 默认为 `0`。冻结 Resource 时可将它设为正数。在卡牌奖励页面，Resource 抽中某张牌且有合法的 `ALT:SKIP` 时，采样器按此概率改为执行跳过。训练和定期评估均记录可改写的抓牌次数和实际强制跳过次数。
 
@@ -50,9 +78,9 @@
 
 ### 学习率与断点
 
-自动调度默认关闭。启用某个模型的 `schedule.<model>.enabled` 后，只观察该模型的 PPO 指标。默认观察有效样本足够时的 Value Explained Variance，达到 `patience` 才按 `factor` 衰减，并按 `rollout_growth` 增加下轮需要的完整 Group 数。多个模型同轮衰减时取最大的扩批因子一次。`max_groups_per_iteration` 限制自动扩批。全局胜率用于配置的 Rank-to-Win 切换，实际 Alpha 改变时会重置 Plateau 比较基线，并暂停配置的轮数。
+自动调度默认关闭。启用 Combat 或 Resource 的 `schedule.<model>.enabled` 后，只观察该模型的 PPO 指标。默认观察有效样本足够时的 Value Explained Variance，达到 `patience` 才按 `factor` 衰减，并按 `rollout_growth` 增加下轮需要的完整 Group 数。多个模型同轮衰减时取最大的扩批因子一次。`max_groups_per_iteration` 限制自动扩批。全局胜率用于配置的 Rank-to-Win 切换，实际 Alpha 改变时会重置 Plateau 比较基线，并暂停配置的轮数。
 
-恢复时沿用检查点中的组数和组大小。每组已有 16 局的旧检查点可用 `--groups-per-iteration 4` 切到每轮 64 局。可用 `--learning-rate combat=0.00015` 单独改学习率，用 `--pause-auto-lr` 或 `--no-pause-auto-lr` 控制自动调度。`--iterations` 在恢复时表示额外轮数。检查点保存在训练轮边界，包含三套模型与 Adam、Map GNN 权重、有界压缩 SIL 回放、策略版本和优化步数、实际 Alpha、调度状态、交互计数、RNG 及展开后的配置。它校验游戏版本和词表，恢复当前策略后重新创建临时推理缓存。异步批次排列和硬件数值实现会影响跨设备的逐位复现。自回归 Map 模型和混合轨迹采用检查点格式 2，既有格式 1 检查点需要重新训练。
+恢复时沿用检查点中的组数和组大小。每组已有 16 局的旧检查点可用 `--groups-per-iteration 4` 切到每轮 64 局。可用 `--learning-rate combat=0.00015` 单独改学习率，用 `--pause-auto-lr` 或 `--no-pause-auto-lr` 控制自动调度。`--iterations` 在恢复时表示额外轮数。检查点保存在训练轮边界，包含三套模型与 Adam、Map GNN 权重、有界压缩 SIL 回放、策略版本和优化步数、实际 Alpha、调度状态、交互计数、RNG 及展开后的配置。它校验游戏版本和词表，恢复当前策略后重新创建临时推理缓存。异步批次排列和硬件数值实现会影响跨设备的逐位复现。Map 仅保存训练计数，不跨轮保留样本。
 
 ### 检查点保存路径
 
@@ -72,7 +100,7 @@ milestone_dir = "milestones"
 
 | 文件 | 保存时机 | 保留 |
 | --- | --- | --- |
-| `latest.pt` | 每轮 PPO 完成后立即保存。当轮需评估时，评估结束后再写入评估进度。 | 覆盖 |
+| `latest.pt` | 每轮在线更新后保存。离线阶段成功后写入更新后的 Map 和已完成标记。 | 覆盖 |
 | `backups/backup-*.pt` | 距上次备份满 30 分钟后的首个 PPO 更新边界。 | 最近 3 份 |
 | `snapshots/snapshot-*.pt` | 训练交互每跨过 100 万步后保存。 | 最近 5 份 |
 | `best.pt`、`best-*.pt` | 首次完整评估建立基线，此后评估胜率至少提高 5 个百分点时更新。 | 当前最佳和历次晋级版本长期保留 |
@@ -100,11 +128,11 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 
 ### 能力里程碑
 
-评估固定游戏与策略采样的 Seed，使用当前发布的策略和独立整局。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 可关闭评估。`best_min_win_rate_delta` 默认 `0.05`。
+评估固定游戏与策略采样的 Seed，使用当前发布的策略和独立整局。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 关闭轮次评估。快照固定评估由 `map_training.offline_after_snapshot` 控制。`best_min_win_rate_delta` 默认 `0.05`。
 
 `evaluation.every_training_steps` 默认为 `0`。设为正数时，在累计训练交互首次跨过对应倍数的 PPO 轮次后评估。只按训练交互评估时，将 `evaluation.every_iterations` 设为 `0`。每次交互里程碑的报告保存在 `evaluations/evaluation-<阈值>.json`，记录触发阈值、实际训练步数、逐局结果、卡牌奖励以及各 Resource 选项的可选次数、选中次数和选中率。
 
-`evaluation.evaluate_initial = true` 在首次采样前完成 0 步评估和对应快照。设置 `evaluation.reward_gate_threshold` 后，步数里程碑的完整评估可推进奖励门槛。第一幕通关率严格超过该值时启用第一幕门槛，之后第二幕至少三胜的全局比例达到该值时改用三胜门槛。每次完整评估最多推进一级。对齐评估周期与快照周期后，快照保存评估结果和下一轮使用的门槛，可直接恢复。
+`evaluation.evaluate_initial = true` 在首次采样前完成 0 步评估和对应快照。设置 `evaluation.reward_gate_threshold` 后，步数里程碑的完整评估可推进奖励门槛。第一幕通关率严格超过该值时启用第一幕门槛，之后第二幕至少三胜的全局比例达到该值时改用三胜门槛。每次完整评估最多推进一级。整数 M 快照保留评估前的奖励门槛，`latest.pt` 包含评估结果和下一轮使用的门槛。
 
 `evaluation.act2_clear_gate_threshold` 可在第二幕三胜门槛阶段继续监测第二幕 Boss 通过率。完整检查点评估达到该比例后，下一轮使用 `reward.require_act2_clear`。通过率使用进入第三幕或通关的局数除以全部评估局数。
 
@@ -125,7 +153,9 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 
 ### 日志
 
-JSONL 记录训练和评估交互量、每模型参数量、学习率、损失、KL、熵、裁剪比例、梯度范数和有效样本数。Explained Variance 比较采样时的旧 Value 与当前 GAE Return，Return 方差为零时记为空。评估记录难度、完成局数、胜率、通过第一幕与到达第三幕的比例，以及真实终局楼层分布。未凑齐真实终局时，各比例记为空。GPU Hours 是 CUDA 轮次的运行时长，GPU 利用率字段是设备级采样，缺少 CUDA 或遥测依赖时为空。环境进程与 Python 的 CPU 时间、IPC 等待、Python 发包和解码、组批、前向与抽样耗时分别记录。
+`models.map` 的 `collected` 是当轮监督计划数，`ancient` 为其中先古预规划数。`samples` 是实际训练样本数，另有 `updates`、`loss`、`head_loss`、`head_samples` 和梯度范数。`online_versions` 对应轮末在线权重，`versions` 对应最终发布版本。`map_offline` 单列离线来源版本、训练计数和耗时，`map_samples` 为累计训练样本数。评估的 `map_value` 记录搜索路径数、决策数及各头有效计划的平均预测概率、实际正例率和 Brier 分数。每条采用的计划计一次，同局决策共享终局。
+
+JSONL 记录训练和评估交互量、模型参数量、学习率以及两套 PPO 的损失、KL、熵、裁剪比例、梯度范数和有效样本数。Explained Variance 比较采样时的旧 Value 与当前 GAE Return，Return 方差为零时记为空。评估记录难度、完成局数、胜率、通过第一幕与到达第三幕的比例，以及真实终局楼层分布。未凑齐真实终局时，各比例记为空。GPU Hours 是 CUDA 轮次的运行时长，GPU 利用率字段是设备级采样，缺少 CUDA 或遥测依赖时为空。环境进程与 Python 的 CPU 时间、IPC 等待、Python 发包和解码、组批、前向与抽样耗时分别记录。
 
 每轮的 `card_rewards` 记录本轮训练采样中的卡牌奖励决策数、抓牌次数和整体抓牌率，`alternatives` 分别记录跳过、重抽等选项。`cards` 按词表牌名记录每张牌的 `offered`、`picked` 和 `pick_rate`。同一张牌在同一决策中重复出现时只计一次。汇总多轮时先分别加总选中次数与出现次数，再相除。
 
@@ -137,7 +167,7 @@ JSONL 记录训练和评估交互量、每模型参数量、学习率、损失�
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/tools/bench_routed_rollout.py --envs 4 --wait-ms 0 0.25 1 --engine-timing
 ```
 
-测试使用固定游戏 Seed 与策略 Seed、8 个完整 Defect 局和 16 维测试网络。计时从首次采样请求开始，进程创建与词表查询在计时之外。相同 FP32 轨迹包含 640 次环境决策。首次请求时其他进程可能仍在初始化。各轮的缓存和 JIT 热身状态会影响短测波动。
+下表为 Map g1 的历史数据。测试使用固定游戏 Seed 与策略 Seed、8 个完整 Defect 局和 16 维测试网络。计时从首次采样请求开始，进程创建与词表查询在计时之外。相同 FP32 轨迹包含 640 次环境决策。首次请求时其他进程可能仍在初始化。各轮的缓存和 JIT 热身状态会影响短测波动。
 
 | 方案 | 决策/秒 | Combat 平均批大小 | Map 平均批大小 |
 | --- | ---: | ---: | ---: |

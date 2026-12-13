@@ -1,4 +1,4 @@
-"""Three PPO learners on complete, terminal-rewarded game groups."""
+"""Combat/Resource PPO and a supervised Map learner on complete, terminal-rewarded game groups."""
 from __future__ import annotations
 
 import tomllib
@@ -17,8 +17,11 @@ from .decision_router import ModelRole, route_decision
 from .entity_models import CombatModel, ResourceModel
 from .group_rollout import GroupRollout, GroupRolloutCollector
 from .map_policy import MapPolicyModel
+from .map_training import MapSample, MapStats, MapTrainingConfig, adopted_samples, train_map
 from .ppo import clipped_policy_loss, gae
-from .routed_rollout import EpisodeTrajectory, PolicyModel, PolicyVersions, RolloutPolicies, RolloutStep, StepType, collate_ppo_steps
+from .routed_rollout import EpisodeTrajectory, PolicyModel, PolicyVersions, RolloutPolicies, RolloutStep, MapMove, collate_ppo_steps
+
+PPO_ROLES = (ModelRole.COMBAT, ModelRole.RESOURCE)
 
 
 @dataclass(frozen=True)
@@ -40,23 +43,15 @@ class PPOConfig:
 class RoutedPPOConfig:
     combat: PPOConfig = PPOConfig()
     resource: PPOConfig = PPOConfig()
-    map: PPOConfig = PPOConfig(learning_rate=1e-4, minibatch_size=8)
     sil: CombatSILConfig = CombatSILConfig()
-    gamma_plan: float = 1.0
-    lambda_plan: float = 1.0
-    virtual_policy_loss_weight: float = 1.0
-    virtual_value_loss_weight: float = 1.0
     environment_policy_loss_weight: float = 1.0
     environment_value_loss_weight: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.gamma_plan != 1.0 or not 0 <= self.lambda_plan <= 1:
-            raise ValueError("gamma_plan 必须为 1，lambda_plan 必须在 0–1 之间")
-        weights = (self.virtual_policy_loss_weight, self.virtual_value_loss_weight,
-                   self.environment_policy_loss_weight, self.environment_value_loss_weight)
+        weights = (self.environment_policy_loss_weight, self.environment_value_loss_weight)
         if any(not np.isfinite(weight) or weight < 0 for weight in weights):
             raise ValueError("PPO 步类型损失权重必须为有限非负数")
-        if any(not (0 <= self[role].gamma <= 1 and 0 <= self[role].gae_lambda <= 1) for role in ModelRole):
+        if any(not (0 <= self[role].gamma <= 1 and 0 <= self[role].gae_lambda <= 1) for role in PPO_ROLES):
             raise ValueError("环境折扣和 GAE lambda 必须在 0–1 之间")
 
     def __getitem__(self, role: ModelRole) -> PPOConfig:
@@ -70,7 +65,7 @@ class RoutedPPOConfig:
     @classmethod
     def from_dict(cls, raw: dict) -> RoutedPPOConfig:
         config = cls()
-        sections = {"defaults", "sil", *(role.value for role in ModelRole)}
+        sections = {"defaults", "sil", *(role.value for role in PPO_ROLES)}
         step_fields = config.__dataclass_fields__.keys() - sections
         unexpected = raw.keys() - sections - step_fields
         if unexpected:
@@ -81,7 +76,7 @@ class RoutedPPOConfig:
 
         defaults = environment_settings(raw.get("defaults", {}))
         models = {role.value: PPOConfig(**(asdict(config[role]) | defaults |
-                                         environment_settings(raw.get(role.value, {})))) for role in ModelRole}
+                                         environment_settings(raw.get(role.value, {})))) for role in PPO_ROLES}
         return cls(**models, sil=CombatSILConfig(**raw.get("sil", {})), **{key: raw[key] for key in raw.keys() & step_fields})
 
 
@@ -93,7 +88,7 @@ class DecisionGAE:
     returns: np.ndarray
 
 
-def _chain_gae(steps: tuple[RolloutStep, ...], indices: list[int], end: int, boot: float) -> DecisionGAE:
+def _chain_gae(steps: tuple[RolloutStep | MapMove, ...], indices: list[int], end: int, boot: float) -> DecisionGAE:
     chain = tuple(steps[i] for i in indices)
     rewards = np.empty(len(chain), dtype=np.float32)
     discounts = np.empty_like(rewards)
@@ -112,7 +107,7 @@ def _chain_gae(steps: tuple[RolloutStep, ...], indices: list[int], end: int, boo
 
 
 def decision_gae(episode: EpisodeTrajectory) -> dict[ModelRole, list[DecisionGAE]]:
-    """Build one chain per battle and one per episode for each of Resource and Map."""
+    """Build one chain per battle and one per episode for Resource."""
     steps = episode.steps
     cutoff_role = None
     if episode.termination == "game_over" and steps and steps[-1].terminated:
@@ -124,13 +119,19 @@ def decision_gae(episode: EpisodeTrajectory) -> dict[ModelRole, list[DecisionGAE
     else:
         raise ValueError(f"轨迹 {episode.episode_id} 缺少真实终局或截断自举价值")
 
-    targets: dict[ModelRole, list[DecisionGAE]] = {role: [] for role in ModelRole}
-    pending: dict[ModelRole, list[int]] = {role: [] for role in ModelRole}
+    targets: dict[ModelRole, list[DecisionGAE]] = {role: [] for role in PPO_ROLES}
+    pending: dict[ModelRole, list[int]] = {role: [] for role in PPO_ROLES}
     combat = ModelRole.COMBAT
     for index, step in enumerate(steps):
+        if step.model == ModelRole.MAP:
+            continue
         pending[step.model].append(index)
         if step.battle_ended and pending[combat]:
             end = index + 1
+            # A map move has no PPO value. Fold it into the exit interval
+            # and bootstrap at the next real actor, never a path probability.
+            while end < len(steps) and steps[end].model == ModelRole.MAP:
+                end += 1
             exit_value = steps[end].old_value if end < len(steps) else boot
             targets[combat].append(_chain_gae(steps, pending[combat], end, exit_value))
             pending[combat].clear()
@@ -173,7 +174,6 @@ class PPOStats:
     gradient_norm: float | None = None
     effective_samples: int = 0
     value_explained_variance: float | None = None
-    virtual: StepPPOStats | None = None
     environment: StepPPOStats | None = None
 
 
@@ -181,7 +181,7 @@ class PPOStats:
 class TrainingIteration:
     groups: tuple[GroupRollout, ...]
     versions: PolicyVersions
-    stats: dict[ModelRole, PPOStats]
+    stats: dict[ModelRole, PPOStats | MapStats]
     sil: CombatSILStats | None = None
 
     @property
@@ -195,6 +195,7 @@ class RoutedPPOTrainer:
 
     def __init__(self, combat: CombatModel, resource: ResourceModel, map_model: MapPolicyModel, *,
                  config: RoutedPPOConfig = RoutedPPOConfig(), versions: PolicyVersions = PolicyVersions(0, 0, 0),
+                 map_training: MapTrainingConfig = MapTrainingConfig(),
                  seed: int | None = None, rollout_device: torch.device | str | None = None,
                  map_rollout_device: torch.device | str | None = None, map_cuda_graphs: bool = False,
                  bf16: bool = False, frozen_roles: frozenset[ModelRole] = frozenset()) -> None:
@@ -203,14 +204,17 @@ class RoutedPPOTrainer:
         self._map_rollout_device = map_rollout_device
         self._map_cuda_graphs = map_cuda_graphs
         self.bf16 = bf16
-        self.frozen_roles = frozen_roles
+        self.map_training = map_training
+        self.map_samples = 0
+        self.frozen_roles = frozen_roles | (frozenset({ModelRole.MAP}) if map_training.frozen else frozenset())
         self._models = {ModelRole.COMBAT: combat, ModelRole.RESOURCE: resource, ModelRole.MAP: map_model}
-        for role in ModelRole:
+        for role in PPO_ROLES:
             cfg = config[role]
             if cfg.minibatch_size < 1 or cfg.epochs < 1:
                 raise ValueError(f"{role} 的 minibatch_size 和 epochs 必须为正数")
         self._optimizers = {role: torch.optim.Adam(model.parameters(), lr=config[role].learning_rate,
-                                                    eps=config[role].adam_eps) for role, model in self._models.items()}
+                                                    eps=config[role].adam_eps) for role, model in self._models.items() if role in PPO_ROLES}
+        self._optimizers[ModelRole.MAP] = torch.optim.Adam(map_model.parameters(), lr=map_training.learning_rate)
         seeds = np.random.SeedSequence(seed).spawn(4)
         self._rngs = {role: np.random.default_rng(child) for role, child in zip(ModelRole, seeds)}
         self._sil_rng = np.random.default_rng(seeds[-1])
@@ -243,13 +247,13 @@ class RoutedPPOTrainer:
         for group in self._optimizers[role].param_groups:
             group["lr"] = rate
 
-    def _capture(self, versions: PolicyVersions) -> RolloutPolicies:
+    def _capture(self, versions: PolicyVersions, previous: RolloutPolicies | None = None) -> RolloutPolicies:
         return RolloutPolicies(self._models[ModelRole.COMBAT], self._models[ModelRole.RESOURCE],
                                self._models[ModelRole.MAP], versions, device=self._rollout_device,
-                               map_device=self._map_rollout_device, map_cuda_graphs=self._map_cuda_graphs,
+                               map_device=self._map_rollout_device, map_cuda_graphs=self._map_cuda_graphs, previous=previous,
                                environment_discounts={role: (self.config[role].gamma, self.config[role].gae_lambda)
-                                                      for role in ModelRole},
-                               lambda_plan=self.config.lambda_plan)
+                                                      for role in PPO_ROLES} |
+                                                     {ModelRole.MAP: (self.map_training.move_discount, 0.)})
 
     def run_iteration(self, collector: GroupRolloutCollector, game_seeds: Sequence[str], *,
                       character: str, ascension: int, policy_seed: int | None = None,
@@ -261,7 +265,32 @@ class RoutedPPOTrainer:
         stats = self.update(groups)
         return TrainingIteration(groups, self.policies.versions, stats, self.sil_stats)
 
-    def update(self, groups: Sequence[GroupRollout]) -> dict[ModelRole, PPOStats]:
+    def train_map_offline(self, rows: Sequence[MapSample], versions: PolicyVersions) -> MapStats:
+        """Publish Map once. Do not advance the PPO, SIL, schedule or environment clocks."""
+        role = ModelRole.MAP
+        published = self.policies
+        if role in self.frozen_roles or versions != published.versions or not rows:
+            raise ValueError("离线训练需要可更新的 Map 和当前冻结快照采集的有效轨迹")
+        optimizer, rng = self._optimizers[role], self._rngs[role]
+        before = deepcopy(optimizer.state_dict())
+        rng_state = deepcopy(rng.bit_generator.state)
+        try:
+            stats = train_map(self._models[role], optimizer, rng, rows, self.map_training,
+                              bf16=self.bf16, epochs=self.map_training.offline_epochs)
+            next_versions = PolicyVersions(versions.combat, versions.resource, versions.map + 1)
+            policies = self._capture(next_versions, published)
+        except Exception:
+            rng.bit_generator.state = rng_state
+            self._models[role].load_state_dict(published._models[role].state_dict())
+            optimizer.load_state_dict(before)
+            optimizer.zero_grad(set_to_none=True)
+            raise
+        self._policies = policies
+        self._optimizer_steps[role] += stats.updates
+        self.map_samples += stats.samples
+        return stats
+
+    def update(self, groups: Sequence[GroupRollout]) -> dict[ModelRole, PPOStats | MapStats]:
         published = self.policies
         versions = published.versions
         episodes = []
@@ -277,14 +306,16 @@ class RoutedPPOTrainer:
                 reward = episode.terminal_reward
                 if reward is None or reward.policy_versions != versions or len(reward.group_results) != len(batch.episodes):
                     raise ValueError(f"轨迹 {episode.episode_id} 缺少当前版本的组内终局奖励")
-                if any(step.policy_version != versions[step.model] for step in episode.steps):
+                if (any(step.policy_version != versions[step.model] for step in episode.steps)
+                        or any(plan.version != versions.map for plan in episode.map_plans)):
                     raise ValueError(f"轨迹 {episode.episode_id} 混入其他策略版本")
                 episodes.append(episode)
 
-        trajectories: dict[ModelRole, list[DecisionGAE]] = {role: [] for role in ModelRole}
-        for episode in episodes:
-            for role, chains in decision_gae(episode).items():
-                trajectories[role].extend(chains)
+        trajectories: dict[ModelRole, list[DecisionGAE]] = {role: [] for role in PPO_ROLES}
+        if any(role not in self.frozen_roles for role in PPO_ROLES):
+            for episode in episodes:
+                for role, chains in decision_gae(episode).items():
+                    trajectories[role].extend(chains)
         iteration = self._completed_iterations + 1
         combat = ModelRole.COMBAT
         combat_frozen = combat in self.frozen_roles
@@ -294,9 +325,7 @@ class RoutedPPOTrainer:
         current_floors = Counter(episode.terminal_reward.result.final_floor for episode in episodes)
         previous_floors = self.sil_stats.current_final_floors if self.sil_stats is not None else {}
         sil_config = self.config.sil
-        next_interactions = self._environment_interactions + sum(
-            step.step_type == StepType.ENVIRONMENT for episode in episodes for step in episode.steps
-        )
+        next_interactions = self._environment_interactions + sum(len(e.steps) for e in episodes)
         reset_at = None
         if sil_config.enabled and not combat_frozen and sil_config.reset_interval_steps:
             threshold = next_interactions // sil_config.reset_interval_steps * sil_config.reset_interval_steps
@@ -304,6 +333,8 @@ class RoutedPPOTrainer:
                 reset_at = threshold
         stats = {}
         optimizer_states = {}
+        map_role = ModelRole.MAP
+        rng_states = [deepcopy(rng.bit_generator.state) for rng in (*self._rngs.values(), self._sil_rng)]
         try:
             for role, chains in trajectories.items():
                 if not chains or role in self.frozen_roles:
@@ -318,22 +349,32 @@ class RoutedPPOTrainer:
             if not combat_frozen:
                 budget = self._sil_credit + stats[combat].updates * sil_config.replay_update_ratio if sil_config.enabled else 0.0
                 batches = int(budget)
+                if batches and historical and combat not in optimizer_states:
+                    optimizer_states[combat] = deepcopy(self._optimizers[combat].state_dict())
                 replay_stats = update_combat_sil(self._models[combat], self._optimizers[combat], historical, sil_config,
                                                  batches=batches, iteration=iteration, rng=self._sil_rng,
                                                  max_grad_norm=self.config.combat.max_grad_norm, bf16=self.bf16)
+            rows = [] if map_role in self.frozen_roles else [row for ep in episodes for row in adopted_samples(ep)]
+            if rows:
+                optimizer_states[map_role] = deepcopy(self._optimizers[map_role].state_dict())
+            stats[map_role] = train_map(self._models[map_role], self._optimizers[map_role], self._rngs[map_role],
+                                        rows, self.map_training, bf16=self.bf16)
             next_versions = PolicyVersions(**{role.value: versions[role] + int(stats[role].updates > 0)
                                                for role in ModelRole})
-            next_policies = self._capture(next_versions) if next_versions != versions else published
+            next_policies = self._capture(next_versions, published) if next_versions != versions else published
             if reset_at is not None:
                 self._combat_replay.clear()
             elif sil_config.enabled and not combat_frozen:
                 self._combat_replay.record(episodes, iteration=iteration)
         except Exception:
+            for rng, prior in zip((*self._rngs.values(), self._sil_rng), rng_states, strict=True):
+                rng.bit_generator.state = prior
             for role, optimizer_state in optimizer_states.items():
                 self._models[role].load_state_dict(published._models[role].state_dict())
                 self._optimizers[role].load_state_dict(optimizer_state)
                 self._optimizers[role].zero_grad(set_to_none=True)
             raise
+        self.map_samples += stats[map_role].samples
         self._policies = next_policies
         self._completed_iterations = iteration
         self._environment_interactions = next_interactions
@@ -359,26 +400,15 @@ class RoutedPPOTrainer:
         # Match the behavior distribution even when the model config has dropout.
         model: PolicyModel = self._models[role].eval()
         optimizer = self._optimizers[role]
-        virtual = np.array([step.step_type == StepType.VIRTUAL for step in steps])
-        active_actor = (np.array([sum(step.candidate_mask) > 1 for step in steps])
-                        if role == ModelRole.MAP else np.ones(len(steps), dtype=bool))
-        by_type = (virtual, ~virtual)
-        value_counts = np.array([group.sum() for group in by_type])
-        actor_counts = np.array([(group & active_actor).sum() for group in by_type])
-        policy_weights = (self.config.virtual_policy_loss_weight, self.config.environment_policy_loss_weight)
-        value_weights = (self.config.virtual_value_loss_weight, self.config.environment_value_loss_weight)
-        normalized = np.zeros_like(advantages)
-        for group in by_type:
-            rows = group & active_actor
-            if rows.any():
-                selected = advantages[rows]
-                normalized[rows] = (selected - selected.mean()) / (selected.std() + 1e-8)
+        normalized = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        policy_weight = self.config.environment_policy_loss_weight
+        value_weight = cfg.value_loss_coefficient * self.config.environment_value_loss_weight
         old_values = np.fromiter((step.old_value for step in steps), dtype=np.float64, count=len(steps))
         target_variance = float(np.var(returns.astype(np.float64)))
         explained = 1 - float(np.var(returns - old_values)) / target_variance if target_variance > 0 else None
         effective = np.zeros(len(steps), dtype=bool)
-        sums = np.zeros((2, 5))
-        measured = np.zeros((2, 5), dtype=np.int64)
+        sums = np.zeros(5)
+        measured = 0
         grad_sum = 0.0
         updates = epochs = 0
         stopped = False
@@ -392,40 +422,23 @@ class RoutedPPOTrainer:
                 returns_mb = torch.as_tensor(returns[indices], device=value.device)
                 log_ratio = log_prob.float() - batch.old_log_prob
                 ratio = log_ratio.exp()
+                value_loss = F.mse_loss(value.float(), returns_mb)
+                policy_loss = clipped_policy_loss(ratio, advantages_mb, cfg.clip)
+                entropy_mean = entropy.mean()
+                kl = (torch.expm1(log_ratio.detach()) - log_ratio.detach()).mean()
+                clip_frac = ((ratio.detach() - 1).abs() > cfg.clip).float().mean()
+                measures = torch.stack((policy_loss.detach(), value_loss.detach(), entropy_mean.detach(),
+                                        kl, clip_frac)).tolist()
+                if not np.isfinite(measures).all():
+                    raise FloatingPointError(f"{role} PPO 统计出现非有限值")
+                sums += len(indices) * np.array(measures)
+                measured += len(indices)
+                stopped = cfg.target_kl is not None and policy_weight > 0 and measures[3] > cfg.target_kl
                 loss = value.new_zeros(())
-                scale = len(steps) / len(indices)
-                for kind, group in enumerate(by_type):
-                    in_group = group[indices]
-                    if not in_group.any():
-                        continue
-                    rows = torch.as_tensor(np.flatnonzero(in_group), device=value.device)
-                    value_loss = F.mse_loss(value[rows].float(), returns_mb[rows])
-                    # Normalize by the cohort frequency, so each step type has its configured
-                    # influence across an epoch even if a minibatch contains only one type.
-                    value_weight = cfg.value_loss_coefficient * value_weights[kind]
-                    if value_weight:
-                        loss = loss + (value_weight * len(rows) * scale / value_counts[kind]) * value_loss
-                    actor_rows = torch.as_tensor(np.flatnonzero(in_group & active_actor[indices]), device=value.device)
-                    policy_loss, entropy_mean, kl, clip_frac = (value.new_zeros(()),) * 4
-                    if len(actor_rows):
-                        actor_ratio = ratio[actor_rows]
-                        policy_loss = clipped_policy_loss(actor_ratio, advantages_mb[actor_rows], cfg.clip)
-                        entropy_mean = entropy[actor_rows].mean()
-                        log_change = log_ratio[actor_rows].detach()
-                        kl = (torch.expm1(log_change) - log_change).mean()
-                        clip_frac = ((actor_ratio.detach() - 1).abs() > cfg.clip).float().mean()
-                        if policy_weights[kind]:
-                            loss = loss + (policy_weights[kind] * len(actor_rows) * scale / actor_counts[kind]) * (
-                                policy_loss - cfg.entropy_coefficient * entropy_mean
-                            )
-                    measures = torch.stack((policy_loss.detach(), value_loss.detach(), entropy_mean.detach(),
-                                            kl, clip_frac)).tolist()
-                    if not np.isfinite(measures).all():
-                        raise FloatingPointError(f"{role} PPO 统计出现非有限值")
-                    counts = np.array([len(actor_rows), len(rows), len(actor_rows), len(actor_rows), len(actor_rows)])
-                    sums[kind] += counts * measures
-                    measured[kind] += counts
-                    stopped |= cfg.target_kl is not None and policy_weights[kind] > 0 and measures[3] > cfg.target_kl
+                if value_weight:
+                    loss = loss + value_weight * value_loss
+                if policy_weight:
+                    loss = loss + policy_weight * (policy_loss - cfg.entropy_coefficient * entropy_mean)
                 if stopped:
                     break
                 if not loss.requires_grad:
@@ -440,22 +453,16 @@ class RoutedPPOTrainer:
             if stopped:
                 break
             epochs += 1
-        policy_loss, value_loss, entropy, approx_kl, clip_fraction = (
-            sums.sum(axis=0) / measured.sum(axis=0).clip(min=1)
-        ).tolist()
-        breakdown = []
-        for kind, group in enumerate(by_type):
-            raw = advantages[group]
-            policy, critic, action_entropy, kl, _ = (sums[kind] / measured[kind].clip(min=1)).tolist()
-            breakdown.append(StepPPOStats(
-                len(raw), int(actor_counts[kind]), policy, critic, action_entropy, kl,
-                float(raw.mean()), float(raw.std()), tuple(np.quantile(raw, [0, 0.05, 0.5, 0.95, 1]).tolist()),
-            ) if len(raw) else None)
+        policy_loss, value_loss, entropy, approx_kl, clip_fraction = (sums / measured).tolist()
+        environment = StepPPOStats(
+            len(steps), len(steps), policy_loss, value_loss, entropy, approx_kl,
+            float(advantages.mean()), float(advantages.std()),
+            tuple(np.quantile(advantages, [0, 0.05, 0.5, 0.95, 1]).tolist()))
         return PPOStats(samples=len(steps), updates=updates, epochs_completed=epochs, early_stopped=stopped,
                         policy_loss=policy_loss, value_loss=value_loss, entropy=entropy, approx_kl=approx_kl,
                         clip_fraction=clip_fraction, gradient_norm=grad_sum / updates if updates else None,
                         effective_samples=int(effective.sum()), value_explained_variance=explained,
-                        virtual=breakdown[0], environment=breakdown[1])
+                        environment=environment)
 
     def state_dict(self) -> dict:
         return {"versions": asdict(self.policies.versions), "ppo_config": asdict(self.config),
@@ -468,27 +475,23 @@ class RoutedPPOTrainer:
                 "rng": {role.value: rng.bit_generator.state for role, rng in self._rngs.items()},
                 "sil_rng": self._sil_rng.bit_generator.state, "sil_credit": self._sil_credit,
                 "sil_stats": asdict(self.sil_stats) if self.sil_stats is not None else None,
+                "map_training": asdict(self.map_training), "map_samples": self.map_samples,
                 "sil_replay": self._combat_replay.state_dict()}
 
     def load_state_dict(self, state: dict) -> None:
         if RoutedPPOConfig.from_dict(state["ppo_config"]) != self.config:
             raise ValueError("检查点的 PPO/SIL 配置与训练器不一致")
+        if state["map_training"] != asdict(self.map_training):
+            raise ValueError("Map g2 training configuration mismatch")
+        self.map_samples = state["map_samples"]
         self.frozen_roles = frozenset(ModelRole(role) for role in state.get("frozen_roles", ()))
         for role, model in self._models.items():
             saved_config = state["model_configs"][role.value]
-            if role == ModelRole.MAP:
-                saved_config = {"extended_observation": False} | saved_config
             if saved_config != asdict(model.config):
                 raise ValueError(f"{role} 检查点的模型配置不一致")
             model.load_state_dict(state["models"][role.value])
             optimizer = self._optimizers[role]
             optimizer.load_state_dict(state["optimizers"][role.value])
-            if isinstance(model, MapPolicyModel):
-                encoder = model.state_encoder
-                moments = optimizer.state.get(encoder.projections["state"].weight, {})
-                for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-                    if name in moments:
-                        moments[name] = encoder.expand_preplan_column(moments[name])
             self._rngs[role].bit_generator.state = state["rng"][role.value]
             self._optimizer_steps[role] = state["optimizer_steps"][role.value]
         self._completed_iterations = state["training_step"]

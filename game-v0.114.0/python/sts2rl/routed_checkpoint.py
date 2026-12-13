@@ -75,9 +75,11 @@ class RoutedCheckpointStore:
             if best is not None and (self.progress.best_win_rate is None or best > self.progress.best_win_rate):
                 self.progress.best_win_rate = best
 
-    def _publish(self, archives: list[Path]) -> None:
+    def _publish(self, archives: list[Path], *, latest: bool = True) -> None:
         # Serialize once. Publish archives before latest so a resumed latest includes their progress.
-        first, *copies = [*archives, self.latest]
+        if not archives and not latest:
+            return
+        first, *copies = archives + ([self.latest] if latest else [])
         save_experiment(first, self.config, self.trainer, self.schedule, self.progress, self.rng, self.vocabulary_hash)
         for path in copies:
             copy_experiment(first, path)
@@ -96,33 +98,36 @@ class RoutedCheckpointStore:
             self.progress.last_backup_at = now
         interval = paths.snapshot_interval_steps
         threshold = steps // interval * interval
-        if previous_steps < threshold and not (self._snapshot_after_evaluation(threshold)
-                                               and self.progress.evaluation_step_threshold == threshold):
+        if previous_steps < threshold:
+            # Publish the online cohort before the fixed evaluation and offline fit.
+            if self.config.map_training.offline_after_snapshot:
+                self.progress.evaluation_pending = True
+                self.progress.evaluation_step_threshold = threshold
             archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         self._publish(archives)
         _prune(self.backups, "backup", 3)
         _prune(self.snapshots, "snapshot", 6 if self.config.evaluation.evaluate_initial else 5)
 
-    def _snapshot_after_evaluation(self, threshold: int) -> bool:
-        spec = self.config.evaluation
-        if threshold == 0:
-            return spec.evaluate_initial
-        gate_enabled = (spec.reward_gate_threshold is not None or spec.act2_clear_gate_threshold is not None
-                        or self.config.reward.max_act2_boss_remaining_hp_ratio is not None)
-        return gate_enabled and threshold % self.config.checkpoint.snapshot_interval_steps == 0
+    def save_map_offline(self, report: dict) -> None:
+        self.progress.last_map_offline = report
+        self._publish([])
 
-    def save_evaluation(self, evaluation: dict) -> None:
+    def save_evaluation(self, evaluation: dict, *, offline: bool = False) -> None:
         threshold = self.progress.evaluation_step_threshold
-        if threshold is not None:
-            report = self.evaluations / f"evaluation-{threshold:012d}.json"
+        if threshold is not None or offline:
+            name = (f"evaluation-{threshold:012d}" if threshold is not None else
+                    f"map-offline-v{evaluation['versions']['map']}")
+            report = self.evaluations / f"{name}.json"
             payload = json.dumps(evaluation, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
             _atomic_write(report, lambda file: file.write(payload.encode("utf-8")))
         self.progress.evaluation_pending = False
         self.progress.evaluation_step_threshold = None
         self.progress.evaluation_interactions += evaluation["interactions"]
-        self.progress.last_evaluation = evaluation
+        # Per-game detail is already archived in the evaluation JSON. Keep
+        # subsequent training checkpoints small even for 5,000-game reports.
+        self.progress.last_evaluation = {k: v for k, v in evaluation.items() if k != "episodes"}
         archives = []
-        if threshold is not None and self._snapshot_after_evaluation(threshold):
+        if threshold == 0 and self.config.evaluation.evaluate_initial:
             archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         rate = evaluation["win_rate"]
         if rate is not None and evaluation["complete"] == evaluation["requested"]:
@@ -136,6 +141,6 @@ class RoutedCheckpointStore:
             if previous is None or (rate > previous and rate >= previous + config.best_min_win_rate_delta - 1e-12):
                 self.progress.best_win_rate = rate
                 archives.extend((self.best.with_name(f"best-{time_ns()}.pt"), self.best))
-        self._publish(archives)
-        if threshold is not None and self._snapshot_after_evaluation(threshold):
-            _prune(self.snapshots, "snapshot", 6 if self.config.evaluation.evaluate_initial else 5)
+        # Best/milestone weights must be the ones that produced these scores.
+        # Keep latest pending until Map training commits, so interruption restarts the whole fixed run.
+        self._publish(archives, latest=not offline)
