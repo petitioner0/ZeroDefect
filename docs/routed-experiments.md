@@ -8,9 +8,11 @@
 # 只跑一轮一组、每组两局，验证本地入口
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --config game-v0.114.0/python/routed-experiment.toml --groups-per-iteration 1 --group-size 2 --envs 2 --iterations 1 --checkpoint-dir out/routed-smoke --log out/routed-smoke/metrics.jsonl
 
-# 恢复，并额外跑一轮
-.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --resume out/routed-smoke/latest.pt --iterations 1 --log out/routed-smoke/metrics.jsonl
+# 恢复并切换到 A10，额外跑一轮
+.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --resume out/routed-smoke/latest.pt --ascension 10 --iterations 1 --log out/routed-smoke/metrics.jsonl
 ```
+
+恢复或迁移检查点时，`--ascension` 可覆盖在线训练难度，省略时沿用存档值。新难度会写入后续检查点。快照评估和 Map 离线采样优先使用 `evaluation.ascension`，可用 `--evaluation-ascension` 覆盖。评估难度为空时跟随训练难度。
 
 用 `--target-training-steps 1000000` 替换 `--iterations`，可按累计真实训练交互步数停止。达到目标的当轮仍会采完全部组，完成 PPO 更新并保存检查点。恢复时沿用已累计的训练步数，评估交互单独计数。
 
@@ -18,7 +20,7 @@
 
 ### Map g2 初始化与独立训练
 
-格式 2 的 Map g1 检查点只用于显式迁移。以下命令以原始 27M 备份为输入，使用独立的新目录。第一条只初始化和保存，不运行环境。第二条手动执行一次固定采样和离线 Map 训练。第三条恢复联合更新。
+格式 2 的 Map g1 检查点只用于显式迁移。以下命令以原始 27M 备份为输入，使用独立的新目录。第一条只初始化和保存，不运行环境。第二条手动采样新对局并离线训练 Map。第三条恢复联合更新。
 
 ```powershell
 $train = 'game-v0.114.0/python/train_routed.py'
@@ -35,24 +37,45 @@ $train = 'game-v0.114.0/python/train_routed.py'
 
 1. 每轮默认采 4 组 × 16 局。Combat 和 Resource 照常更新。Map 仅使用这 64 局采用的计划，随机打乱并遍历一次，保留末尾不足 64 个计划的小批。
 2. 当轮跨过 `checkpoint.snapshot_interval_steps`（默认 1,000,000）时，先保存 `snapshots/snapshot-<阈值>.pt` 与 `latest.pt`。快照含三模型、各自的 Adam 和待评估标记。以实际轮末交互数为准。
-3. 固定三模型，按 `evaluation.seed` 和 `evaluation.ascension` 采 5,000 局。每局有独立的游戏种子和策略种子，各百万步使用同一组种子。写入 `evaluations/evaluation-<阈值>.json`，最佳模型及里程碑使用本次参评权重。与其他评估周期重合时只采一次，旧配置的 128 局由这批固定评估替代。
-4. 收齐真实终局后，把同一批被采用的计划交给 Map 单独监督训练。默认遍历一遍。固定评估只计一次评估交互，不增加在线步数、PPO 轮数或 SIL 年龄。逐局汇总指标，Map 临时数据在本次离线阶段结束后释放。
-5. 用更新后的 Map 写入 `latest.pt`，继续在线联合训练。原始整数 M 快照不覆盖。从该快照或离线处理未完成的 `latest.pt` 恢复会重新执行固定采样与离线更新。已完成的 `latest.pt` 从下一轮继续。训练目标刚好落在快照边界时，先完成离线阶段再退出。
+3. 冻结三模型，按评估难度采 5,000 局。每次离线训练都重新生成批次种子，分别为每局分配游戏种子和策略种子，不消耗在线采样的随机数流。写入 `evaluations/evaluation-<阈值>.json`，最佳模型及里程碑使用本次参评权重。与其他评估周期重合时只采一次，这 5,000 局取代原来的 128 局评估。
+4. 收齐真实终局后，把同一批被采用的计划交给 Map 单独监督训练。默认遍历一遍。这批对局只计一次评估交互，不增加在线步数、PPO 轮数或 SIL 年龄。逐局汇总指标，Map 临时数据在本次离线阶段结束后释放。
+5. 用更新后的 Map 写入 `latest.pt`，继续在线联合训练。原始整数 M 快照不覆盖。从该快照或离线处理未完成的 `latest.pt` 恢复会重新抽取种子、采样整批对局并执行离线更新。已完成的 `latest.pt` 从下一轮继续。训练目标刚好落在快照边界时，先完成离线阶段再退出。
 
-`--map-offline` 单独执行一次固定评估和 Map 更新后退出。`--map-offline-episodes N` 和 `--map-offline-epochs N` 分别设置固定局数和离线遍历轮数。`--no-map-offline-after-snapshot` 可关闭快照触发的联合评估和离线训练，单独配置的普通评估仍执行。`--freeze-map` 保留固定评估，跳过 Map 更新。`--map-only` 在在线模式下仅冻结两个 PPO 模型。
+`--map-offline` 重新采样并完成一次评估和 Map 更新后退出。此时传入的 `--map-offline-episodes N` 只改变本次局数。在线模式下该参数设置后续每次离线采样局数。`--map-offline-epochs N` 设置同一批数据的遍历轮数。`--no-map-offline-after-snapshot` 可关闭快照触发的联合评估和离线训练，单独配置的普通评估仍执行。`--freeze-map` 跳过 Map 更新，评估沿用 `evaluation.seed`。
 
-固定评估的种子也用于训练 Map。检查对新地图的泛化表现时，使用独立评估入口并指定其他 `--seed`。
+报告里的 `sampling_seed` 是本批实际使用的种子，逐局明细保留 `seed` 和 `policy_seed`。要重建该批种子列表，使用离线更新前的快照运行 `evaluate_routed.py`，传入 `--seed <sampling_seed> --episodes 5000`，局数与原报告保持一致。
+
+### 百万步离线训练的损失观察
+
+每次快照的 5,000 局同时用于评估与训练，所有采用的计划一起打乱，每个计划默认训练一次。每 100 次 Map 更新汇总已有的小批训练损失，按计划数加权。各预测头分别按窗口内有效样本数统计掩码 BCE。观察不引入额外对局、验证集或网络前向。
+
+连续 3 个完整窗口没有刷新最低训练损失时，记录首次饱和。降幅须超过 0.000001，以过滤浮点误差。`saturation.onset` 为先前最低点，`saturation.confirmed` 为确认点，均保存本批及累计的计划数和优化器步数。饱和不会触发早停或调整学习率。若后续损失再创新低，`best` 继续更新。未满 100 步的末尾窗口只记录损失。全程未检测到饱和则记 `status=not_reached` 和 `saturation=null`。
+
+曲线在每个窗口结束后写入 `evaluations/map-training-loss-<阈值>.json`，训练结束后同时保存在 `metrics.jsonl` 的 `map_offline.training_curve`。
+
+### 随机选路冷启动
+
+从上文迁移得到的 `initial.pt` 开始，在 A10 冻结 Combat 和 Resource，先随机选路采 10,000 局，再用这批对局训练 Map。训练后单独用 Map g2 评估 200 局。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/train_routed.py --resume out/g2/initial.pt --map-only --map-offline --random-map --map-offline-episodes 10000 --ascension 10 --evaluation-ascension 10 --log out/g2/metrics.jsonl
+.\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/evaluate_routed.py --checkpoint out/g2/latest.pt --ascension 10 --episodes 200 --seed (Get-Random) --output out/g2/evaluations/a10-after-200.json
+```
+
+`--random-map` 仅用于手动离线采样。每次移动和先古前规划都从能到达幕末的合法后继中逐跳均匀抽样，跳过 Map 网络与 MCTS。完整计划仍传给 Combat 和 Resource，移动时只执行首跳。未到真实终局的尝试单列在 `incomplete_attempts`，最多补采三轮。若仍未收齐整批则中止更新。
+
+`evaluations/map-offline-v0.json` 同时记录训练前的随机选路基线。该基线不计入最佳模型或里程碑，也不计算路径预测误差。恢复联合训练时从 `latest.pt` 启动并传入 `--joint`。
 
 ### 建议初始配置
 
 默认每轮采样 4 个不同的游戏 Seed，每个 Seed 采满 16 条完整轨迹。所有轨迹共用采样环境池，环境完成一局后继续领取下一局。每组单独计算终局排名，随后合并 64 条轨迹执行一轮 PPO 更新。`envs` 独立控制并行环境数，默认值为 4。
 
-示例配置固定游戏版本、角色和随机种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat 和 Resource 的默认学习率为 `3e-4`，Map 为 `1e-4`。示例在 A0 训练，每百万步固定评估和 Map 离线采样使用 A10。恢复已有检查点沿用其评估难度。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
+示例配置固定游戏版本、角色和在线训练种子，使用现有模型规模、0.25 ms 凑批、推理批上限 64、紧凑观测和 FP32。Combat 和 Resource 的默认学习率为 `3e-4`，Map 为 `1e-4`。示例在 A0 训练，每百万步的评估与 Map 离线采样使用 A10。恢复已有检查点沿用其评估难度。 [routed-experiment.toml](../game-v0.114.0/python/routed-experiment.toml)
 
 | TOML 段 | 配置 |
 | --- | --- |
 | `[game]` | `version`、`character`、`ascension`、`mode`。 |
-| `[models.combat]`、`[models.resource]`、`[models.map]` | 模型规模，Map 的 `search_budget`（每决策最多 64 条完整路径）、`search_batch_size`（每环境每轮 16 条）、`path_batch_size`（合批前向上限 512）、`exploration`（UCT 系数）、`objective`（`current_act` 或 `victory`）与 `topology_cache_size`。`[models]` 的 `strategic_path_conditioning` 控制 Combat / Resource 的路线条件，也可分别覆盖。 |
+| `[models.combat]`、`[models.resource]`、`[models.map]` | 模型规模，Map 的 `search_budget`（每决策最多 64 条完整路径）、`search_batch_size`（每环境每轮 16 条）、`path_batch_size`（合批前向上限 512）、`exploration`（UCT 系数）、`objective`（默认 `remaining_mean` 等权平均剩余目标，旧存档的 `current_act` 自动迁移，`victory` 只用胜率）与 `topology_cache_size`。`[models]` 的 `strategic_path_conditioning` 控制 Combat / Resource 的路线条件，也可分别覆盖。 |
 | `[rollout]` | `envs`、`group_size`、`groups_per_iteration`、`infer_wait_ms`、`max_inference_batch`、`compact_observations`。 |
 | `[map_training]` | `learning_rate`、`batch_size`（每小批计划数）、`offline_after_snapshot`、`offline_episodes`、`offline_epochs`、`max_grad_norm`、`frozen`、`move_discount`（其他模型折叠地图移动时的折扣）。 |
 | `[ppo]` | `environment_policy_loss_weight` 与 `environment_value_loss_weight`，默认均为 1。 |
@@ -122,13 +145,15 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 
 用 [evaluate_routed.py](../game-v0.114.0/python/evaluate_routed.py) 加载指定检查点并保存 JSON 报告。默认沿用检查点里的评估局数、种子、难度和设备，命令行可以覆盖。训练内评估也调用这个文件，新增和调整评估指标集中在此处。
 
+独立评估时，`--map-search-budget N` 只覆盖本次每个地图决策最多评估的完整路径数。对比预算时固定检查点、`--seed`、`--episodes`、`--ascension` 与 `--envs`，为各档指定独立输出文件。报告的 `map_search_budget` 是上限，`map_value.paths_per_decision` 是实际均值。`elapsed_seconds` 记录整批对局采样耗时，排除模型加载和环境创建。
+
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -I game-v0.114.0/python/evaluate_routed.py --checkpoint out/routed-smoke/latest.pt --output out/routed-smoke/standalone-evaluation.json --episodes 128
 ```
 
 ### 能力里程碑
 
-评估固定游戏与策略采样的 Seed，使用当前发布的策略和独立整局。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 关闭轮次评估。快照固定评估由 `map_training.offline_after_snapshot` 控制。`best_min_win_rate_delta` 默认 `0.05`。
+普通评估按 `evaluation.seed` 生成对局。与 Map 离线训练共用的快照评估每次重新抽取种子。只有请求的所有局都到达真实终局才更新最佳或里程碑。`evaluation.ascension` 省略时沿用训练难度，`evaluation.every_iterations = 0` 关闭轮次评估。快照评估和离线更新由 `map_training.offline_after_snapshot` 控制。`best_min_win_rate_delta` 默认 `0.05`。
 
 `evaluation.every_training_steps` 默认为 `0`。设为正数时，在累计训练交互首次跨过对应倍数的 PPO 轮次后评估。只按训练交互评估时，将 `evaluation.every_iterations` 设为 `0`。每次交互里程碑的报告保存在 `evaluations/evaluation-<阈值>.json`，记录触发阈值、实际训练步数、逐局结果、卡牌奖励以及各 Resource 选项的可选次数、选中次数和选中率。
 

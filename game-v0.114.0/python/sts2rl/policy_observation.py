@@ -4,7 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
+from typing import NamedTuple
 
+from sts2env.observation import _node_id
 from sts2env import ActionCandidate, ActionKind, DecisionKind, MapObservation, NodeId, Obs, TokenKind, Zone
 
 
@@ -54,8 +56,7 @@ class Candidate:
     tool: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _Row:
+class _Row(NamedTuple):
     ref: int
     kind: int
     content: int
@@ -72,12 +73,18 @@ class _Row:
 
 
 class _Frame:
-    def __init__(self, obs: Obs) -> None:
+    def __init__(self, obs: Obs, *, resource: bool = False) -> None:
         obs._require_public()
         self.rows = tuple(_Row(i, *fields, values) for i, (fields, values) in
                           enumerate(zip(obs.tok_ints.tolist(), obs.tok_feats.tolist())))
         self.global_row = next(row for row in self.rows if row.kind == TokenKind.GLOBAL)
-        self.actions = obs.actions
+        # Bundles and minigames need the extended candidate payload. Other
+        # resource pages only consume the four public integer columns.
+        if resource and obs.format_version == 32 and obs.decision not in (DecisionKind.BUNDLE, DecisionKind.MINIGAME):
+            self.actions = tuple(Candidate(kind, source, target, content)
+                                 for kind, source, target, content in obs.cand_ints[:obs.num_actions, :4].tolist())
+        else:
+            self.actions = obs.actions
         self.selection_refs = {a.source for a in self.actions if a.kind == ActionKind.SELECT_CARD}
         self.by_owner: dict[int, list[_Row]] = {}
         for row in self.rows:
@@ -264,7 +271,7 @@ class ResourceObservation:
             obs.decision == DecisionKind.CARD_SELECT and obs.in_combat
         ):
             raise ValueError("Resource 观测需要资源或战斗外选牌决策")
-        frame = _Frame(obs)
+        frame = _Frame(obs, resource=True)
         g = frame.global_row.values
         inventory = _inventory(frame)
         state = frame.global_row.token(
@@ -306,11 +313,11 @@ def _resource_page(frame: _Frame, decision: DecisionKind) -> tuple[tuple[Entity,
                     bundles[bundle] = next_ref
                     tokens.append(Entity("bundle", ref=next_ref))
                     next_ref += 1
-                row = replace(row, owner=bundles[bundle])
+                row = row._replace(owner=bundles[bundle])
             elif row.ref in selected_cards:
-                row = replace(row, owner=chosen_group)
+                row = row._replace(owner=chosen_group)
             elif row.zone in _REWARD_ZONES and row.owner < 0:
-                row = replace(row, owner=groups.get(row.zone, -1))
+                row = row._replace(owner=groups.get(row.zone, -1))
             tokens.extend(_card(frame, row, context=Context.SHOP if decision == DecisionKind.SHOP else None))
         elif row.kind == TokenKind.RELIC and (row.zone in _OFFERS or row.ref in referenced):
             tokens.extend(_relic(row, context=Context.SHOP if decision == DecisionKind.SHOP else None))
@@ -339,7 +346,7 @@ def _resource_page(frame: _Frame, decision: DecisionKind) -> tuple[tuple[Entity,
 
     actions = []
     for original in frame.actions:
-        action = _candidate(original)
+        action = original if isinstance(original, Candidate) else _candidate(original)
         if original.kind == ActionKind.PICK_BUNDLE:
             if original.bundle_index not in bundles:
                 bundles[original.bundle_index] = next_ref
@@ -366,26 +373,41 @@ class MapPolicyObservation:
 
     @classmethod
     def from_frame(cls, obs: Obs) -> MapPolicyObservation:
-        if obs.decision != DecisionKind.MAP and not obs.ancient_relic_offer:
-            raise ValueError("Map 观测需要地图决策或先古遗物选择")
-        frame = _Frame(obs)
-        g = frame.global_row.values
-        public_map = obs.map
-        numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], public_map.free_travel_uses,
-                   *_player_state_features(obs), int(obs.ancient_relic_offer), public_map.act)
-        state = frame.global_row.token("state", numbers)
-        nodes = []
-        for row in frame.rows:
-            if row.kind != TokenKind.MAP_NODE:
-                continue
-            f = row.values
-            nodes.append(row.token("node", (f[0], f[2], f[3], f[4]), context=Context.MAP_GRAPH))
-            if row.aux:
-                nodes.append(row.attachment("quest", row.aux))
-            nodes.extend(child.token("quest") for child in frame.by_owner.get(row.ref, ()))
-        if obs.ancient_relic_offer:
-            legal = tuple(n.node_id for n in public_map.nodes if n.selectable)
-        else:
-            node_ids = {n.entity.instance_id: n.node_id for n in public_map.nodes}
-            legal = tuple(node_ids[a.source] for a in frame.actions if a.kind == ActionKind.MAP_MOVE)
-        return cls(state, (*_campaign(frame, obs), *_inventory(frame)), tuple(nodes), public_map, legal)
+        state, inventory, nodes, legal, _, _ = project_map_tokens(obs)
+        return cls(state, inventory, nodes, obs.map, legal)
+
+
+def project_map_tokens(obs: Obs):
+    """Read dynamic map data once, without rebuilding permanent edges on a cache hit."""
+    if obs.decision != DecisionKind.MAP and not obs.ancient_relic_offer:
+        raise ValueError("Map 观测需要地图决策或先古遗物选择")
+    frame = _Frame(obs)
+    g = frame.global_row.values
+    boots = obs.map_free_travel_uses if obs.map_paths is None else obs.map_paths.free_travel_uses
+    numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], boots,
+               *_player_state_features(obs), int(obs.ancient_relic_offer), obs.act)
+    state = frame.global_row.token("state", numbers)
+    inventory = (*_campaign(frame, obs), *_inventory(frame))
+    nodes = []
+    node_ids = {}
+    offsets = {}
+    selectable = []
+    current = None
+    for row in frame.rows:
+        if row.kind != TokenKind.MAP_NODE:
+            continue
+        f = row.values
+        node = _node_id((int(f[0]), int(f[1])))
+        node_ids[row.ref] = node
+        offsets[node] = 1 + len(inventory) + len(nodes)
+        if f[3]:
+            selectable.append(node)
+        if f[4]:
+            current = node
+        nodes.append(row.token("node", (f[0], f[2], f[3], f[4]), context=Context.MAP_GRAPH))
+        if row.aux:
+            nodes.append(row.attachment("quest", row.aux))
+        nodes.extend(child.token("quest") for child in frame.by_owner.get(row.ref, ()))
+    legal = (tuple(selectable) if obs.ancient_relic_offer else
+             tuple(node_ids[a.source] for a in frame.actions if a.kind == ActionKind.MAP_MOVE))
+    return state, inventory, tuple(nodes), legal, current, offsets

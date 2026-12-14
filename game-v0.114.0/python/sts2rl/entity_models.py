@@ -119,14 +119,20 @@ def collate_resource_observations(
 ) -> ResourceBatch:
     rows = [(obs.state, *obs.inventory, *obs.page, *obs.strategic_path) for obs in observations]
     state, refs = pack_states(rows, RESOURCE_FIELDS, device)
-    packed = _pack_candidates(observations, refs, device)
-    width = packed[0].shape[1]
+    width = max(len(obs.actions) for obs in observations)
+    # Assemble dense action columns on the host. Avoid small tensor writes per
+    # row and per shop item, and transfer sparse indices with the same buffer.
+    columns = []
+    features = []
     alt_rows, alt_ids, tool_rows, tool_ids = [], [], [], []
-    initial_logit_features = torch.zeros((len(observations), width, 2), dtype=torch.float32)
-    for b, obs in enumerate(observations):
+    for b, (obs, lookup) in enumerate(zip(observations, refs, strict=True)):
+        bias = [[0., 0.] for _ in range(width)]
+        features.append(bias)
         shop_items = {item.ref: item for item in obs.page if item.ref >= 0}
         shop_groups = {}
         for i, action in enumerate(obs.actions):
+            columns.append((action.kind, lookup[action.source] if action.source >= 0 else -1,
+                            lookup[action.target] if action.target >= 0 else -1, 1))
             if action.content_id:
                 alt_rows.append(b * width + i)
                 alt_ids.append(action.content_id)
@@ -134,7 +140,7 @@ def collate_resource_observations(
                 tool_rows.append(b * width + i)
                 tool_ids.append(action.tool)
             if action.kind == ActionKind.CARD_REWARD_ALT and action.content_id == CARD_REWARD_SKIP_ID:
-                initial_logit_features[b, i, 0] = 1
+                bias[i][0] = 1.
             if action.kind == ActionKind.BUY:
                 item = shop_items[action.source]
                 if item.kind in ("card", "potion", "relic"):
@@ -143,10 +149,15 @@ def collate_resource_observations(
                     shop_groups[i] = "removal"
         counts = Counter(shop_groups.values())
         for i, group in shop_groups.items():
-            initial_logit_features[b, i, 1] = -log(counts[group])
-    parameters = (torch.tensor(values, dtype=torch.long, device=device)
-                  for values in (alt_rows, alt_ids, tool_rows, tool_ids))
-    return ResourceBatch(state, *packed, *parameters, initial_logit_features.to(device=device))
+            bias[i][1] = -log(counts[group])
+        columns.extend([(0, -1, -1, 0)] * (width - len(obs.actions)))
+    dense = torch.tensor(columns, dtype=torch.long).flatten()
+    sparse = torch.tensor(alt_rows + alt_ids + tool_rows + tool_ids, dtype=torch.long)
+    buffer = torch.cat((dense, sparse)).to(device=device)
+    action, source, target, mask = buffer[:dense.numel()].view(len(rows), width, 4).unbind(-1)
+    parameters = buffer[dense.numel():].split([len(alt_rows), len(alt_ids), len(tool_rows), len(tool_ids)])
+    return ResourceBatch(state, action, source, target, mask.bool(), *parameters,
+                         torch.tensor(features, dtype=torch.float32, device=device))
 
 
 def collate_entity_observations(

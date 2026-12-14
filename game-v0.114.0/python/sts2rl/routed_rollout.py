@@ -22,7 +22,7 @@ from .decision_router import ModelRole, route_decision
 from .entity_models import CombatModel, EntityBatch, ResourceModel, StrategicPath, collate_entity_observations
 from .map_gnn import MapTopology
 from .map_planning import PlannedPath
-from .map_policy import MapPlan, MapPolicyModel
+from .map_policy import MapPlan, MapPolicyModel, random_map_plan
 from .policy_observation import CARD_REWARD_SKIP_ID
 from .terminal_reward import TerminalReward
 from .precision import network_precision
@@ -312,9 +312,10 @@ def policy_sampling_seeds(count: int, seed: int | None = None) -> tuple[int, ...
 class RoutedRolloutCollector:
     """Refill free engine slots and coalesce ready frames by their sole owner."""
 
-    def __init__(self, env: VecEnv, options: RolloutOptions = RolloutOptions()) -> None:
+    def __init__(self, env: VecEnv, options: RolloutOptions = RolloutOptions(), *, random_map: bool = False) -> None:
         self.env = env
         self.options = options
+        self.random_map = random_map
         self.profile = RolloutProfile()
         self._topologies: OrderedDict[bytes, MapTopology] = OrderedDict()
 
@@ -481,9 +482,13 @@ class RoutedRolloutCollector:
                         graphs = [self._topology(obs, model.config.topology_cache_size) for obs in observations]
                         profile.collate_seconds += perf_counter() - began
                         began = perf_counter()
-                        with network_precision(device, self.options.bf16):
-                            plans = model.plan(observations, topologies=graphs, parameter_version=version,
-                                               generators=[episode.policy_rng for episode in episodes])
+                        if self.random_map:
+                            plans = [random_map_plan(obs, graph, episode.policy_rng, model.config.path_max_length, version)
+                                     for obs, graph, episode in zip(observations, graphs, episodes, strict=True)]
+                        else:
+                            with network_precision(device, self.options.bf16):
+                                plans = model.plan(observations, topologies=graphs, parameter_version=version,
+                                                   generators=[episode.policy_rng for episode in episodes])
                         profile.forward_seconds += perf_counter() - began
                         began = perf_counter()
                         for slot, obs, episode, plan in zip(slots, observations, episodes, plans):
@@ -568,17 +573,18 @@ def collate_ppo(batches: Sequence[RolloutBatch], model: PolicyModel) -> PPOBatch
     return collate_ppo_steps(steps, model, versions)
 
 
-def collate_ppo_steps(steps: tuple[RolloutStep, ...], model: PolicyModel, versions: PolicyVersions) -> PPOBatch:
+def collate_ppo_steps(steps: tuple[RolloutStep, ...], model: PolicyModel, versions: PolicyVersions,
+                      *, inputs: EntityBatch | None = None) -> PPOBatch:
     """Collate only one model's minibatch, retaining original action indices."""
     role = model_role(model)
     if not steps or any(step.model != role or step.policy_version != versions[role] for step in steps):
         raise ValueError(f"PPO 组批缺少一致的 {role} 采样记录")
 
     device = next(model.parameters()).device
-    observations = [step.observation for step in steps]
     if isinstance(model, MapPolicyModel):
         raise TypeError("Map g2 uses supervised learning")
-    inputs = collate_entity_observations(observations, device=device)
+    if inputs is None:
+        inputs = collate_entity_observations([step.observation for step in steps], device=device)
     path = None
     if model.config.strategic_path_conditioning:
         path = collate_path_contexts([step.strategic_path for step in steps], model.config.strategic_path_length, device)

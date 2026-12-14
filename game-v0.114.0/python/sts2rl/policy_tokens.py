@@ -71,14 +71,23 @@ def pack_states(
                 paths.append(b * width + i)
                 distances.append(token.distance)
 
-    def indices(data) -> Tensor:
-        return torch.tensor(data, dtype=torch.long, device=device)
-
-    numbers = {kind: (indices(offsets[kind]), torch.tensor(data, dtype=torch.float32, device=device))
-               for kind, data in values.items()}
-    return StateTokens(indices(ids), indices(kinds), indices(contexts), torch.tensor(valid, device=device),
-                       indices(relations).reshape(-1, 3), numbers, indices(paths), indices(distances),
-                       max(distances, default=-1) + 1), refs
+    # Keep only two host-to-device copies regardless of the number of token kinds.
+    # Numeric and positional indices are relative to this batch's padded width.
+    shape = (len(rows), width)
+    dense = torch.tensor([ids, kinds, contexts, valid], dtype=torch.long)
+    edge = torch.tensor(relations, dtype=torch.long).reshape(-1, 3)
+    sparse = [torch.tensor(x, dtype=torch.long) for x in (paths, distances, *offsets.values())]
+    parts = [dense, edge, *sparse]
+    integers = torch.cat([t.flatten() for t in parts]).to(device=device)
+    chunks = integers.split([t.numel() for t in parts])
+    content, types, context, mask = chunks[0].view(4, *shape).unbind()
+    sizes = [len(v) * fields[k] for k, v in values.items()]
+    floats = torch.tensor([x for group in values.values() for row in group for x in row],
+                          dtype=torch.float32, device=device)
+    numbers = {name: (idx, data.view(-1, fields[name]))
+               for name, idx, data in zip(values, chunks[4:], floats.split(sizes), strict=True)}
+    return StateTokens(content, types, context, mask.bool(), chunks[1].view(-1, 3), numbers,
+                       chunks[2], chunks[3], max(distances, default=-1) + 1), refs
 
 
 # These columns are flags or exact public coordinates, not scalar magnitudes.

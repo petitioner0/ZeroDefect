@@ -16,7 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from evaluate_routed import card_reward_metrics, evaluate, floor_pass_rates, seeds
+from evaluate_routed import MapTrainingCurve, card_reward_metrics, evaluate, floor_pass_rates, seeds
 from sts2env import EntityVocabulary, VecEnv
 from sts2rl.decision_router import ModelRole
 from sts2rl.entity_models import CombatModel, ResourceModel, ResourceModelConfig
@@ -69,7 +69,7 @@ def main() -> None:
     stop.add_argument("--target-training-steps", type=int,
                       help="Stop after a complete round reaches this cumulative training environment step count")
     stop.add_argument("--map-offline", action="store_true",
-                      help="Run one fixed evaluation, train Map on those plans, save latest and exit")
+                      help="Evaluate fresh games, train Map on those plans, save latest and exit")
     stop.add_argument("--initialize-only", action="store_true",
                       help="Save the initial checkpoint on CPU without running rollouts or PPO")
     parser.add_argument("--config", type=Path, help="Unified experiment TOML")
@@ -84,7 +84,8 @@ def main() -> None:
     parser.add_argument("--group-size", type=int)
     parser.add_argument("--envs", type=int)
     parser.add_argument("--character")
-    parser.add_argument("--ascension", type=int)
+    parser.add_argument("--ascension", type=int,
+                        help="Set training ascension, including on resume. Omit to keep the configured level.")
     parser.add_argument("--device")
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None,
                         help="Use BF16 autocast for all routed rollout and training forwards")
@@ -108,10 +109,14 @@ def main() -> None:
     parser.add_argument("--freeze-map", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--joint", action="store_true", help="Unfreeze Combat and Resource on resume")
     parser.add_argument("--map-only", action="store_true", help="Freeze Combat and Resource, train Map g2")
-    parser.add_argument("--map-offline-episodes", type=int, help="Fixed evaluation and offline sample size (5000)")
-    parser.add_argument("--map-offline-epochs", type=int, help="Passes over this fixed collection (1)")
+    parser.add_argument("--map-offline-episodes", type=int, help="Fresh games per offline run (5000)")
+    parser.add_argument("--random-map", action="store_true", help="Use uniform random map moves for --map-offline only")
+    parser.add_argument("--evaluation-ascension", type=int, help="Difficulty for evaluation and offline Map collection")
+    parser.add_argument("--map-offline-epochs", type=int, help="Passes over the current collection (1)")
     parser.add_argument("--map-offline-after-snapshot", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
+    if args.random_map and not args.map_offline:
+        parser.error("--random-map requires --map-offline")
     if args.map_offline and (args.freeze_map or args.resource_only or args.reinitialize_resource):
         parser.error("--map-offline updates Map only")
     if any(n is not None and n < 1 for n in (args.map_offline_episodes, args.map_offline_epochs)):
@@ -142,9 +147,9 @@ def main() -> None:
         parser.error("--reinitialize-resource 需要 --resume")
     if args.initialize_only and args.checkpoint_dir is None and args.output is None:
         parser.error("--initialize-only 需要显式指定新的 --checkpoint-dir 或 --output")
-    if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.ascension,
-                                                   args.group_size, args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
-        parser.error("恢复时从检查点读取游戏、模型、种子、组大小和目标配置")
+    if args.resume and any(x is not None for x in (args.config, args.ppo_config, args.character, args.group_size,
+                                                   args.seed, args.reward_alpha, args.binary_win_rate_threshold)):
+        parser.error("恢复时从检查点读取角色、模型、种子、组大小和目标配置")
     if args.config and args.ppo_config:
         parser.error("使用 --config 时在同一份 TOML 内设置 PPO")
 
@@ -165,6 +170,8 @@ def main() -> None:
     offline_overrides = {name: getattr(args, "map_" + name)
                          for name in ("offline_episodes", "offline_epochs", "offline_after_snapshot")
                          if getattr(args, "map_" + name) is not None}
+    # A one-off cold start may use a larger collection than future million-step runs.
+    manual_episodes = offline_overrides.pop("offline_episodes", None) if args.map_offline else None
     config = replace(config, map_training=replace(config.map_training, **offline_overrides))
     try:
         checkpoint_config = resolve_checkpoints(config.checkpoint, directory=args.checkpoint_dir,
@@ -173,8 +180,9 @@ def main() -> None:
         parser.error(str(error))
     config = replace(config,
                      checkpoint=checkpoint_config,
-                     evaluation=replace(config.evaluation, every_iterations=args.evaluation_every_iterations)
-                     if args.evaluation_every_iterations is not None else config.evaluation,
+                     evaluation=replace(config.evaluation, **{k: v for k, v in (
+                         ("every_iterations", args.evaluation_every_iterations),
+                         ("ascension", args.evaluation_ascension)) if v is not None}),
                      game=replace(config.game, **{name: getattr(args, name) for name in ("character", "ascension")
                                                    if getattr(args, name) is not None}),
                      rollout=replace(config.rollout, **{name: getattr(args, name) for name in ("envs", "group_size", "groups_per_iteration")
@@ -289,7 +297,7 @@ def main() -> None:
 
         collector = GroupRolloutCollector(env, k=config.rollout.group_size, reward_config=config.reward,
                                           options=rollout_options, game_mode=config.game.mode)
-        evaluator = RoutedRolloutCollector(env, rollout_options)
+        evaluator = RoutedRolloutCollector(env, rollout_options, random_map=args.random_map)
         if config.evaluation.evaluate_initial and trainer.training_step == 0 and progress.last_evaluation is None:
             progress.evaluation_pending = True
             progress.evaluation_step_threshold = 0
@@ -301,17 +309,18 @@ def main() -> None:
             threshold = progress.evaluation_step_threshold
             snapshot_eval = (threshold is not None and threshold > 0
                              and threshold % config.checkpoint.snapshot_interval_steps == 0)
-            fixed = args.map_offline or (snapshot_eval and config.map_training.offline_after_snapshot)
-            offline = fixed and ModelRole.MAP not in trainer.frozen_roles
-            spec = replace(config.evaluation, episodes=config.map_training.offline_episodes) if fixed else config.evaluation
+            offline_batch = args.map_offline or (snapshot_eval and config.map_training.offline_after_snapshot)
+            offline = offline_batch and ModelRole.MAP not in trainer.frozen_roles
+            spec = (replace(config.evaluation, episodes=manual_episodes or config.map_training.offline_episodes)
+                    if offline_batch else config.evaluation)
             versions = trainer.policies.versions
             root = Path(config.checkpoint.directory)
             root.mkdir(parents=True, exist_ok=True)
             with (OfflinePlans(versions.map, root) if offline else nullcontext()) as plans:
                 result = evaluate(replace(config, evaluation=spec), evaluator, trainer,
-                                  vocab if fixed or threshold is not None else None, plans=plans)
+                                  vocab if offline_batch or threshold is not None else None, plans=plans)
                 elapsed = perf_counter() - started
-                if threshold is not None or fixed:
+                if threshold is not None or offline_batch:
                     if result["complete"] != result["requested"]:
                         raise RuntimeError(f"评估只完成 {result['complete']}/{result['requested']} 局，未更新 Map")
                     result.update(threshold_training_interactions=threshold,
@@ -331,14 +340,23 @@ def main() -> None:
                 checkpoints.save_evaluation(result, offline=offline)
                 if offline:
                     fit_started = perf_counter()
-                    stats = trainer.train_map_offline(plans, versions)
+                    curve = None
+                    if snapshot_eval:
+                        curve = MapTrainingCurve(
+                            episodes=spec.episodes, threshold=threshold, seed=result["sampling_seed"],
+                            start_step=trainer._optimizer_steps[ModelRole.MAP], start_samples=trainer.map_samples,
+                            output=root / "evaluations" / f"map-training-loss-{threshold:012d}.json")
+                    stats = trainer.train_map_offline(plans, versions, curve=curve)
                     fit_seconds = perf_counter() - fit_started
                     if device.type == "cuda":
                         progress.gpu_hours += fit_seconds / 3600
-                    report = {"threshold": threshold, "episodes": spec.episodes, "source_versions": asdict(versions),
+                    report = {"threshold": threshold, "episodes": spec.episodes, "sampling_seed": result["sampling_seed"],
+                              "source_versions": asdict(versions), "map_policy": result["map_policy"],
                               "versions": asdict(trainer.policies.versions), "training_seconds": fit_seconds,
                               "optimizer_steps": trainer._optimizer_steps[ModelRole.MAP],
                               "cumulative_samples": trainer.map_samples, **asdict(stats)}
+                    if curve is not None:
+                        report["training_curve"] = curve.report
                     checkpoints.save_map_offline(report)
                     print(json.dumps({"map_offline": report}, allow_nan=False), file=sys.stderr, flush=True)
             return progress.last_evaluation, perf_counter() - started, process_time() - cpu_started

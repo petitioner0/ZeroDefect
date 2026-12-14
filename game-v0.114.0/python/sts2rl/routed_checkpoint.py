@@ -99,7 +99,7 @@ class RoutedCheckpointStore:
         interval = paths.snapshot_interval_steps
         threshold = steps // interval * interval
         if previous_steps < threshold:
-            # Publish the online cohort before the fixed evaluation and offline fit.
+            # Publish the online cohort before evaluation and offline fitting.
             if self.config.map_training.offline_after_snapshot:
                 self.progress.evaluation_pending = True
                 self.progress.evaluation_step_threshold = threshold
@@ -130,7 +130,8 @@ class RoutedCheckpointStore:
         if threshold == 0 and self.config.evaluation.evaluate_initial:
             archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         rate = evaluation["win_rate"]
-        if rate is not None and evaluation["complete"] == evaluation["requested"]:
+        # The Map weights never participated in a random-route baseline.
+        if evaluation.get("map_policy") != "random" and rate is not None and evaluation["complete"] == evaluation["requested"]:
             config = self.config.checkpoint
             reached = [evaluation["act1_clear_rate"] >= config.act1_clear_rate,
                        evaluation["act3_reach_rate"] >= config.act3_reach_rate]
@@ -142,5 +143,5 @@ class RoutedCheckpointStore:
                 self.progress.best_win_rate = rate
                 archives.extend((self.best.with_name(f"best-{time_ns()}.pt"), self.best))
         # Best/milestone weights must be the ones that produced these scores.
-        # Keep latest pending until Map training commits, so interruption restarts the whole fixed run.
+        # Keep latest pending until Map training commits. A retry collects fresh games.
         self._publish(archives, latest=not offline)

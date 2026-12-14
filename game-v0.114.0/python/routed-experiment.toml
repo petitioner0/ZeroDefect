@@ -24,7 +24,7 @@ path_batch_size = 512
 search_budget = 64
 search_batch_size = 16
 exploration = 1.0
-objective = "current_act"
+objective = "remaining_mean"
 topology_cache_size = 128
 
 [rollout]

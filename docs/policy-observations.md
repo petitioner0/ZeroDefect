@@ -93,7 +93,7 @@ Map g2 的一次规划记录整条真实节点 ID 路径与类型序列，双 Bo
 | Map 路径 logits | `[C,3]` | 三个独立二分类头，各自用 sigmoid。 |
 | Combat、Resource 的 `action_mask, logits, probabilities` | 各 `[B_m,A_m]`，bool 或 float32 | 按引擎行排序。 |
 
-`token_valid=True` 表示真实状态 Token。Map 路径批大小只限制单次前向，比较路径时使用当前目标头的预测概率。
+`token_valid=True` 表示真实状态 Token。Map 路径批大小只限制单次前向，比较路径时默认使用当前幕及后续目标的预测概率均值。
 
 ## 候选动作引用与评分
 

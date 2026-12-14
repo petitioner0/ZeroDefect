@@ -1,4 +1,4 @@
-"""Supervised Map training on a single rollout or a fixed offline collection."""
+"""Supervised Map training on a single rollout or a fresh offline collection."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -83,8 +83,7 @@ class OfflinePlans(Sequence[MapSample]):
             self._offsets.append((index, start, self._file.tell() - start))
 
     def order_by_seed(self):
-        # Environment slots finish asynchronously. Restore request and decision
-        # order before shuffling so replaying a pending checkpoint uses the same batches.
+        # Restore request order before shuffling, independent of when each slot finished.
         self._offsets.sort()
 
     def __len__(self):
@@ -119,7 +118,7 @@ class MapStats:
 
 @torch.enable_grad()
 def train_map(model, optimizer, rng, rows: Sequence[MapSample], config: MapTrainingConfig, *,
-              bf16: bool, epochs: int = 1) -> MapStats:
+              bf16: bool, epochs: int = 1, curve=None) -> MapStats:
     """Shuffle without replacement. Consume every adopted decision, including a short last batch."""
     if config.frozen or not rows:
         return MapStats()
@@ -148,6 +147,11 @@ def train_map(model, optimizer, rng, rows: Sequence[MapSample], config: MapTrain
             optimizer.step()
             totals += torch.cat((sums.detach(), counts, loss.detach()[None] * len(batch), norm[None]))
             updates += 1
+            if curve is not None:
+                seen = epoch * len(rows) + start + len(batch)
+                final = seen == len(rows) * epochs
+                if updates % curve.interval == 0 or final:
+                    curve.record(seen, updates, totals.tolist(), final=final)
 
     samples = len(rows) * epochs
     values = totals.tolist()

@@ -240,6 +240,10 @@ def read_experiment(path: Path, *, migrate_map: bool = False) -> dict:
         state["experiment_config"]["map_training"] = dict(settings)
     if state.get("checkpoint_schema") != 3:
         raise ValueError("Map g2 requires schema 3. To import Combat/Resource use train_routed.py --reinitialize-map")
+    # Upgrade both copies before the trainer checks config equality on resume.
+    for models in (state["experiment_config"]["models"], state["model_configs"]):
+        if models["map"].get("objective") == "current_act":
+            models["map"]["objective"] = "remaining_mean"
     return state
 
 

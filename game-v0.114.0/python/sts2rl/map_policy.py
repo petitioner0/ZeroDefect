@@ -15,7 +15,7 @@ from sts2env import EntityVocabulary, NodeId, Obs
 from .map_cuda_graphs import MapScoreGraphs
 from .map_gnn import MapTopology, ReverseDAGGNN, RolloutTopologyCache
 from .map_planning import PathSearch, PlannedPath, PlanningRules
-from .policy_observation import Entity, MapPolicyObservation
+from .policy_observation import Entity, project_map_tokens
 from .policy_tokens import EntityEncoderConfig, TokenEncoder, pack_states
 
 
@@ -47,14 +47,14 @@ class MapPolicyConfig:
     search_budget: int = 64
     search_batch_size: int = 16
     exploration: float = 1.0
-    objective: str = "current_act"
+    objective: str = "remaining_mean"
 
     def __post_init__(self):
         for key in ("path_max_length", "path_batch_size", "search_budget", "search_batch_size",
                     "state_layers", "path_layers", "topology_cache_size"):
             if type(getattr(self, key)) is not int or getattr(self, key) < 1:
                 raise ValueError(f"{key} must be a positive integer")
-        if not isfinite(self.exploration) or self.exploration < 0 or self.objective not in ("current_act", "victory"):
+        if not isfinite(self.exploration) or self.exploration < 0 or self.objective not in ("remaining_mean", "victory"):
             raise ValueError("Invalid UCT exploration or Map objective")
 
 
@@ -73,17 +73,13 @@ class MapState:
 
     @classmethod
     def from_frame(cls, obs: Obs, topology: MapTopology | None = None) -> MapState:
-        frame = MapPolicyObservation.from_frame(obs)
-        m = frame.map
-        if m.boss_node_id is None:
+        if obs.map_boss_node_id is None:
             raise ValueError("地图规划需要最终 Boss 节点 ID")
-        graph = topology or MapTopology.from_map(m)
-        tokens = (frame.state, *frame.inventory, *frame.nodes)
-        offsets = {t.ref: i for i, t in enumerate(tokens) if t.kind == "node"}
-        by_id = {n.node_id: offsets[n.entity.instance_id] for n in m.nodes}
-        current = next((n.node_id for n in m.nodes if n.current), None)
-        return cls(tokens, graph, tuple(by_id[n.node_id] for n in graph.nodes), m.act, m.floor,
-                   current, frame.legal_nodes, m.boss_node_id, m.free_travel_uses, obs.ancient_relic_offer)
+        graph = topology or MapTopology.from_map(obs.map)
+        state, inventory, nodes, legal, current, offsets = project_map_tokens(obs)
+        boots = obs.map_free_travel_uses if obs.map_paths is None else obs.map_paths.free_travel_uses
+        return cls((state, *inventory, *nodes), graph, tuple(offsets[n.node_id] for n in graph.nodes),
+                   obs.act, obs.floor, current, legal, NodeId(obs.map_boss_node_id), boots, obs.ancient_relic_offer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,12 +88,30 @@ class MapPlan:
     path: PlannedPath
     probabilities: tuple[float, ...]
     evaluated: int
-    head: int
+    head: int | None  # First head included in the mean, or None for random routes.
     version: int
 
     @property
     def executed_node(self) -> NodeId | None:
         return None if self.state.ancient else self.path.next_node_id
+
+
+def random_map_plan(obs: Obs, topology: MapTopology, generator: torch.Generator,
+                    max_length: int, version: int) -> MapPlan:
+    """Cold start: choose uniformly at each legal fork, without scoring any paths."""
+    state = MapState.from_frame(obs, topology)
+    rules = PlanningRules(topology, state.boss, bool(state.boots))
+    choices = rules.first(state.current, state.legal, state.boots, max_length)
+    rng = Random(torch.randint(2**32, (), generator=generator, dtype=torch.long).item())
+    ids = []
+    while True:
+        pos = rng.choice(choices)
+        ids.append(pos[0])
+        if pos[0] == state.boss:
+            break
+        choices = rules.successors(pos)
+    path = PlannedPath(tuple(ids), tuple(rules.nodes[n].node_type_id for n in ids))
+    return MapPlan(state, path, (), 0, None, version)
 
 
 class PathTransformer(nn.Module):
@@ -206,7 +220,7 @@ class MapPolicyModel(nn.Module):
         seeds = ([torch.randint(2**32, (), generator=g, dtype=torch.long).item() for g in generators]
                  if generators is not None else [0] * len(states))
         searches = [self._search(s, Random(seed)) for s, seed in zip(states, seeds, strict=True)]
-        heads = [min(s.act, 2) if cfg.objective == "current_act" else 2 for s in states]
+        first_heads = [min(s.act, 2) if cfg.objective == "remaining_mean" else 2 for s in states]
         best = [None] * len(states)
         while True:
             pending = []
@@ -220,7 +234,8 @@ class MapPolicyModel(nn.Module):
                 break
             logits = self.score_paths(encoded, states, [(i, t.path) for i, t in pending])
             for (i, task), probs in zip(pending, logits.float().sigmoid().tolist(), strict=True):
-                value = probs[heads[i]]
+                remaining = probs[first_heads[i]:]
+                value = sum(remaining) / len(remaining)
                 if not isfinite(value):
                     raise FloatingPointError("Non-finite Map value")
                 task.backup(value)
@@ -231,5 +246,5 @@ class MapPolicyModel(nn.Module):
         for i, (_, ids, probs) in enumerate(best):
             search = searches[i]
             path = PlannedPath(ids, tuple(search.rules.nodes[n].node_type_id for n in ids))
-            plans.append(MapPlan(states[i], path, probs, search.root.visits, heads[i], parameter_version))
+            plans.append(MapPlan(states[i], path, probs, search.root.visits, first_heads[i], parameter_version))
         return tuple(plans)

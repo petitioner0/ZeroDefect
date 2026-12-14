@@ -19,6 +19,7 @@ from .group_rollout import GroupRollout, GroupRolloutCollector
 from .map_policy import MapPolicyModel
 from .map_training import MapSample, MapStats, MapTrainingConfig, adopted_samples, train_map
 from .ppo import clipped_policy_loss, gae
+from .ppo_inputs import PPOInputCache
 from .routed_rollout import EpisodeTrajectory, PolicyModel, PolicyVersions, RolloutPolicies, RolloutStep, MapMove, collate_ppo_steps
 
 PPO_ROLES = (ModelRole.COMBAT, ModelRole.RESOURCE)
@@ -265,7 +266,7 @@ class RoutedPPOTrainer:
         stats = self.update(groups)
         return TrainingIteration(groups, self.policies.versions, stats, self.sil_stats)
 
-    def train_map_offline(self, rows: Sequence[MapSample], versions: PolicyVersions) -> MapStats:
+    def train_map_offline(self, rows: Sequence[MapSample], versions: PolicyVersions, *, curve=None) -> MapStats:
         """Publish Map once. Do not advance the PPO, SIL, schedule or environment clocks."""
         role = ModelRole.MAP
         published = self.policies
@@ -276,7 +277,7 @@ class RoutedPPOTrainer:
         rng_state = deepcopy(rng.bit_generator.state)
         try:
             stats = train_map(self._models[role], optimizer, rng, rows, self.map_training,
-                              bf16=self.bf16, epochs=self.map_training.offline_epochs)
+                              bf16=self.bf16, epochs=self.map_training.offline_epochs, curve=curve)
             next_versions = PolicyVersions(versions.combat, versions.resource, versions.map + 1)
             policies = self._capture(next_versions, published)
         except Exception:
@@ -412,11 +413,15 @@ class RoutedPPOTrainer:
         grad_sum = 0.0
         updates = epochs = 0
         stopped = False
+        # Cache only the current role's immutable inputs, for this update alone.
+        device = next(model.parameters()).device
+        cache = PPOInputCache([step.observation for step in steps]) if cfg.epochs > 1 else None
         for _ in range(cfg.epochs):
             order = self._rngs[role].permutation(len(steps))
             for start in range(0, len(steps), cfg.minibatch_size):
                 indices = order[start:start + cfg.minibatch_size]
-                batch = collate_ppo_steps(tuple(steps[i] for i in indices), model, versions)
+                inputs = cache.gather(indices, device) if cache is not None else None
+                batch = collate_ppo_steps(tuple(steps[i] for i in indices), model, versions, inputs=inputs)
                 log_prob, value, entropy = batch.evaluate(model, bf16=self.bf16)
                 advantages_mb = torch.as_tensor(normalized[indices], device=value.device)
                 returns_mb = torch.as_tensor(returns[indices], device=value.device)
