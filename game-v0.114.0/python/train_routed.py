@@ -109,7 +109,7 @@ def main() -> None:
     parser.add_argument("--freeze-map", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--joint", action="store_true", help="Unfreeze Combat and Resource on resume")
     parser.add_argument("--map-only", action="store_true", help="Freeze Combat and Resource, train Map g2")
-    parser.add_argument("--map-offline-episodes", type=int, help="Fresh games per offline run (5000)")
+    parser.add_argument("--map-offline-episodes", type=int, help="Override the number of fresh games per offline run")
     parser.add_argument("--random-map", action="store_true", help="Use uniform random map moves for --map-offline only")
     parser.add_argument("--evaluation-ascension", type=int, help="Difficulty for evaluation and offline Map collection")
     parser.add_argument("--map-offline-epochs", type=int, help="Passes over the current collection (1)")

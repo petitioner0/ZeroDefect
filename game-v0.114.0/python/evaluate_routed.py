@@ -287,7 +287,7 @@ def evaluate_policies(config: ExperimentConfig, collector: RoutedRolloutCollecto
             discarded.append({"seed": requests[index]["seed"], "policy_seed": policy_seeds[index],
                               "termination": episode.termination, "error": episode.error})
             return
-        health = final.act2_boss_health_at_loss if hp_limit is not None and final is not None else None
+        health = final.act2_boss_health_at_loss if final is not None else None
         if vocab is not None:
             cards.add(episode, vocab)
             resources.add(episode, vocab)
@@ -300,7 +300,7 @@ def evaluate_policies(config: ExperimentConfig, collector: RoutedRolloutCollecto
                               "card_reward_pick_to_skip_probability": episode.card_reward_pick_to_skip_probability}
             if record_routes:
                 details[index]["map_moves"] = route_choices(episode, vocab, config.models.map.path_max_length)
-            if hp_limit is not None:
+            if health is not None or hp_limit is not None:
                 details[index]["act2_boss_health_at_loss"] = health
         if not finished:
             return

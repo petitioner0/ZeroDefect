@@ -19,7 +19,7 @@ from .precision import network_precision
 class MapTrainingConfig:
     learning_rate: float = 1e-4
     batch_size: int = 64
-    offline_episodes: int = 5000
+    offline_episodes: int = 1500
     offline_epochs: int = 1
     offline_after_snapshot: bool = True
     max_grad_norm: float = 1.
