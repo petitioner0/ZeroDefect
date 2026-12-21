@@ -16,7 +16,7 @@ COMBAT_FIELDS = dict(
     state=7, run=3, act=0, boss=0, creature=7, phase=1, power=2, impaled=2,
     attack_intent=2, status_intent=1, intent=0, stars=1, orb_capacity=1, arrows=2, orb=3,
     card=11, growth=1, known_draw=1, enchantment=2, affliction=1, customization=2, rider=0,
-    relic=4, counter=1, relic_hp=2, potion=0, selection=4, hint=0, path=0,
+    relic=4, counter=1, relic_hp=2, potion=0, selection=4, hint=0,
 )
 
 _KINDS = {name: i for i, name in enumerate(COMBAT_FIELDS, 1)}
@@ -27,7 +27,7 @@ _GROWTH = tuple(_COMBAT_GROWTH)
 _TINKERS = tuple(_TINKER_TYPES)
 
 
-def _project(observations: Sequence[Obs], paths: Sequence[tuple[int, ...]], lengths: np.ndarray,
+def _project(observations: Sequence[Obs], lengths: np.ndarray,
              actions: np.ndarray, action_frames: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     batch = np.arange(len(observations), dtype=np.int64)
     starts = np.cumsum(lengths) - lengths
@@ -52,11 +52,11 @@ def _project(observations: Sequence[Obs], paths: Sequence[tuple[int, ...]], leng
     prompt = 4 * section + local * stride
     integers, numerics = [], []
 
-    def emit(name, frames, order, ids=0, context=0, ref=-1, parent=-1, distance=-1, values=()):
+    def emit(name, frames, order, ids=0, context=0, ref=-1, parent=-1, values=()):
         count = len(frames)
         if not count:
             return
-        fields = np.empty((count, 8), dtype=np.int64)
+        fields = np.empty((count, 7), dtype=np.int64)
         fields[:, 0] = frames
         fields[:, 1] = order
         fields[:, 2] = ids
@@ -64,7 +64,6 @@ def _project(observations: Sequence[Obs], paths: Sequence[tuple[int, ...]], leng
         fields[:, 4] = context
         fields[:, 5] = ref
         fields[:, 6] = parent
-        fields[:, 7] = distance
         data = np.zeros((count, _NUMERIC_WIDTH), dtype=np.float32)
         width = COMBAT_FIELDS[name]
         if width:
@@ -171,22 +170,13 @@ def _project(observations: Sequence[Obs], paths: Sequence[tuple[int, ...]], leng
     attachment("hint", hints, prompt[hints] + 1, ids=aux[hints])
     children = children[prompts[owner[children]]]
     token("hint", children, prompt[owner[children]] + 8 * (local[children] + 1))
-    if any(paths):
-        path_frames = np.repeat(batch, list(map(len, paths)))
-        positions = np.fromiter((i for path in paths for i in range(len(path))), dtype=np.int64)
-        ids = np.fromiter((node for path in paths for node in path), dtype=np.int64)
-        emit("path", path_frames, 5 * section + positions, ids,
-             np.where(positions == 0, Context.CURRENT_PATH, Context.FUTURE_PATH), distance=positions)
-
     rows = np.concatenate(integers)
     order = np.lexsort((rows[:, 1], rows[:, 0]))
     return rows[order], np.concatenate(numerics)[order]
 
 
-def pack_combat_frames(observations: Sequence[Obs], paths: Sequence[tuple[int, ...]],
+def pack_combat_frames(observations: Sequence[Obs],
                        device: torch.device | str | None) -> tuple[StateTokens, Tensor, Tensor, Tensor, Tensor]:
-    if len(observations) != len(paths):
-        raise ValueError("Combat 观测与战略路径数量必须一致")
     if any(o.decision != DecisionKind.COMBAT and not (o.decision == DecisionKind.CARD_SELECT and o.in_combat)
            for o in observations):
         raise ValueError("Combat 观测需要战斗或战斗内选牌决策")
@@ -199,8 +189,8 @@ def pack_combat_frames(observations: Sequence[Obs], paths: Sequence[tuple[int, .
     action_frames = np.repeat(batch, action_counts)
     if np.any(raw_actions[:, 1:3] >= lengths[action_frames, None]):
         raise KeyError("Combat 候选引用超出了当前帧")
-    rows, numbers = _project(observations, paths, lengths, raw_actions, action_frames)
-    frames, _, content, types, contexts, refs, owners, distances = rows.T
+    rows, numbers = _project(observations, lengths, raw_actions, action_frames)
+    frames, _, content, types, contexts, refs, owners = rows.T
     counts = np.bincount(frames, minlength=len(batch))
     width = int(counts.max())
     token_rows = np.arange(len(rows)) - (np.cumsum(counts) - counts)[frames]
@@ -218,7 +208,6 @@ def pack_combat_frames(observations: Sequence[Obs], paths: Sequence[tuple[int, .
     if np.any(parents < 0):
         raise KeyError("Combat 实体引用了缺少的所属记录")
     relations = np.column_stack((frames[children], token_rows[children], parents))
-    with_distance = distances >= 0
 
     candidates = np.full((3, len(batch), int(action_counts.max())), -1, dtype=np.int64)
     candidates[0].fill(0)
@@ -244,16 +233,16 @@ def pack_combat_frames(observations: Sequence[Obs], paths: Sequence[tuple[int, .
             selected = types == kind
             offsets[name] = flat[selected]
             features[name] = numbers[selected, :columns]
-    integer_fields = [*tokens, valid, relations, flat[with_distance], distances[with_distance],
+    integer_fields = [*tokens, valid, relations,
                       *candidates, mask, *offsets.values()]
     integer_buffer = torch.from_numpy(np.concatenate([x.ravel() for x in integer_fields], dtype=np.int64)).to(device=device)
     views = [x.reshape(field.shape) for x, field in zip(integer_buffer.split([f.size for f in integer_fields]),
                                                        integer_fields, strict=True)]
-    ids, kinds, contexts, valid, relations, positions, distances, action, source, target, mask, *row_offsets = views
+    ids, kinds, contexts, valid, relations, action, source, target, mask, *row_offsets = views
     float_buffer = torch.from_numpy(np.concatenate([x.ravel() for x in features.values()])).to(device=device)
     floats = [x.reshape(field.shape) for x, field in zip(float_buffer.split([f.size for f in features.values()]),
                                                         features.values(), strict=True)]
     sparse = {name: (rows, values) for name, rows, values in zip(features, row_offsets, floats, strict=True)}
-    state = StateTokens(ids, kinds, contexts, valid.bool(), relations, sparse, positions, distances, max(map(len, paths)))
+    state = StateTokens(ids, kinds, contexts, valid.bool(), relations, sparse)
     return state, action, source, target, mask.bool()
 

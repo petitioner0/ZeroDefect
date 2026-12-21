@@ -99,24 +99,15 @@ class RoutedCheckpointStore:
         interval = paths.snapshot_interval_steps
         threshold = steps // interval * interval
         if previous_steps < threshold:
-            # Publish the online cohort before evaluation and offline fitting.
-            if self.config.map_training.offline_after_snapshot:
-                self.progress.evaluation_pending = True
-                self.progress.evaluation_step_threshold = threshold
             archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         self._publish(archives)
         _prune(self.backups, "backup", 3)
         _prune(self.snapshots, "snapshot", 6 if self.config.evaluation.evaluate_initial else 5)
 
-    def save_map_offline(self, report: dict) -> None:
-        self.progress.last_map_offline = report
-        self._publish([])
-
-    def save_evaluation(self, evaluation: dict, *, offline: bool = False) -> None:
+    def save_evaluation(self, evaluation: dict) -> None:
         threshold = self.progress.evaluation_step_threshold
-        if threshold is not None or offline:
-            name = (f"evaluation-{threshold:012d}" if threshold is not None else
-                    f"map-offline-v{evaluation['versions']['map']}")
+        if threshold is not None:
+            name = f"evaluation-{threshold:012d}"
             report = self.evaluations / f"{name}.json"
             payload = json.dumps(evaluation, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
             _atomic_write(report, lambda file: file.write(payload.encode("utf-8")))
@@ -130,8 +121,7 @@ class RoutedCheckpointStore:
         if threshold == 0 and self.config.evaluation.evaluate_initial:
             archives.append(self.snapshots / f"snapshot-{threshold:012d}.pt")
         rate = evaluation["win_rate"]
-        # The Map weights never participated in a random-route baseline.
-        if evaluation.get("map_policy") != "random" and rate is not None and evaluation["complete"] == evaluation["requested"]:
+        if rate is not None and evaluation["complete"] == evaluation["requested"]:
             config = self.config.checkpoint
             reached = [evaluation["act1_clear_rate"] >= config.act1_clear_rate,
                        evaluation["act3_reach_rate"] >= config.act3_reach_rate]
@@ -143,5 +133,4 @@ class RoutedCheckpointStore:
                 self.progress.best_win_rate = rate
                 archives.extend((self.best.with_name(f"best-{time_ns()}.pt"), self.best))
         # Best/milestone weights must be the ones that produced these scores.
-        # Keep latest pending until Map training commits. A retry collects fresh games.
-        self._publish(archives, latest=not offline)
+        self._publish(archives)

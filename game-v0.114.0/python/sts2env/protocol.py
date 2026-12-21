@@ -12,10 +12,9 @@ if TYPE_CHECKING:
     from .observation import ActionCandidate, CombatObservation, EntityObservation, MapObservation, ResourceObservation
 
 FIRST_PUBLIC_FORMAT = 30
-FORMAT_MAP_PATHS = 31
 FORMAT_VERSION = 32
 # 历史帧只用于诊断。各格式的列宽保留在下方，公开观测见 docs/observation-schema.md。
-COMPAT_VERSIONS = range(12, FORMAT_VERSION + 1)
+COMPAT_VERSIONS = (*range(12, 31), FORMAT_VERSION)
 FORMAT_REGENT = 20
 FORMAT_SILENT = 21
 FORMAT_IRON_NECRO = 22
@@ -136,31 +135,6 @@ class Zone(IntEnum):
     DRAW_TOP3 = 18          # 第 3 张及以后
 
 
-@dataclass(frozen=True)
-class MapPathData:
-    lengths: np.ndarray
-    node_type_ids: np.ndarray  # [路径候选数, 配置上限]，0 是填充
-    representative_node_ids: tuple[tuple[int, ...], ...] | np.ndarray
-    raw_count: int
-    elapsed_microseconds: int
-    free_travel_uses: int
-    path_width: int | None = None
-
-    @property
-    def model_types(self) -> np.ndarray:
-        return self.node_type_ids[:, :int(self.lengths.max(initial=0))]
-
-    @property
-    def next_node_ids(self) -> tuple[int, ...]:
-        if isinstance(self.representative_node_ids, np.ndarray):
-            return tuple(self.representative_node_ids[:, 0].tolist())
-        return tuple(int(path[0]) for path in self.representative_node_ids)
-
-    @property
-    def max_length(self) -> int:
-        return self.path_width or self.node_type_ids.shape[1]
-
-
 @dataclass
 class Obs:
     """一个决策点的观测。公开格式的 tok_priv 全零，用于兼容批次布局。"""
@@ -172,7 +146,6 @@ class Obs:
     cand_feats: np.ndarray        # float32[m, CAND_FEATS]
     labels: list[str] = field(default_factory=list)
     extra: dict | None = None     # 整局 reset 带 snapshots 时：选路线帧有 "snapshot"（玩家快照 JSON 文本），战斗开始帧有 "combat"
-    map_paths: MapPathData | None = None
     wire_bytes: int = 0
     map_boss_node_id: int | None = None
     map_free_travel_uses: int = 0
@@ -284,33 +257,8 @@ def parse(buf: bytes, *, compact: bool = False) -> Obs:
     cand_feats = take(np.float32, m * ncf, (m, ncf))
     if ncf < CAND_FEATS and not (compact and ver >= FIRST_PUBLIC_FORMAT):
         cand_feats = np.pad(cand_feats, ((0, 0), (0, CAND_FEATS - ncf)))
-    map_paths = None
-    if ver == FORMAT_MAP_PATHS and a[1] == DecisionKind.MAP:
-        width, raw_count, paths, microseconds, free_uses = map(int, take(np.int32, 5, (5,)))
-        dense = None
-        if compact and paths:
-            length = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
-            count = paths * (1 + 2 * length)
-            if 1 <= length <= width and off + 4 * count <= len(buf):
-                rows = np.frombuffer(buf, dtype=np.int32, count=count, offset=off).reshape(paths, 1 + 2 * length)
-                if np.all(rows[:, 0] == length):
-                    dense = MapPathData(rows[:, 0], rows[:, 1:1 + length], rows[:, 1 + length:], raw_count,
-                                        microseconds, free_uses, width)
-                    off += 4 * count
-        if dense is None:
-            lengths = np.empty(paths, np.int32)
-            types = np.zeros((paths, width), np.int32)
-            representatives = []
-            for row in range(paths):
-                length = int(take(np.int32, 1, (1,))[0])
-                if not 1 <= length <= width:
-                    raise ValueError(f"地图路径长度 {length} 超出 1–{width}")
-                lengths[row] = length
-                types[row, :length] = take(np.int32, length, (length,))
-                representatives.append(tuple(map(int, take(np.int32, length, (length,)))))
-            dense = MapPathData(lengths, types, tuple(representatives), raw_count, microseconds, free_uses)
-        map_paths = dense
-    boss_node_id, free_travel_uses = None, 0
+    boss_node_id = None
+    free_travel_uses = int(tok_feats[0, 19]) if ver == FORMAT_VERSION and n else 0
     if ver >= 32 and a[1] == DecisionKind.MAP:
         boss_node_id, free_travel_uses = map(int, take(np.int32, 2, (2,)))
     elif ver >= 32 and a[1] == DecisionKind.EVENT and a[18] == 1:
@@ -323,5 +271,5 @@ def parse(buf: bytes, *, compact: bool = False) -> Obs:
     if len(buf) >= off + 4:
         extra_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
         extra = json.loads(buf[off + 4:off + 4 + extra_len].decode("utf-8"))
-    return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra, map_paths, len(buf) + 4,
+    return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra, len(buf) + 4,
                boss_node_id, free_travel_uses)

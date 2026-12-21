@@ -58,7 +58,6 @@ public sealed partial class Observation
     public readonly List<int> CI = new(16 * CandInts);
     public readonly List<float> CF = new(16 * 14);
     public readonly List<string> Labels = new();
-    MapPathPlan? _mapPlan;
     (int BossNodeId, int FreeTravelUses)? _mapTravel;
     /// <summary>附加信息（JSON 文本，见 Snapshot.Extra）：有就在文字之后再写一段 int32 字节数 + 内容，没有就不写，旧的读取端照常工作。</summary>
     public string? Extra;
@@ -312,15 +311,13 @@ public sealed partial class Observation
 
     /// <summary>
     /// 格式 32 在地图候选之后、标签之前写入最终 Boss 节点 ID 和当前飞靴次数。
-    /// 格式 31 使用同一位置存储完整路径。
     /// </summary>
     public byte[] Serialize()
     {
         byte[] labelBytes = Labels.Count > 0 ? System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(Labels)) : Array.Empty<byte>();
         byte[]? extraBytes = Extra != null ? System.Text.Encoding.UTF8.GetBytes(Extra) : null;
-        int pathInts = _mapTravel.HasValue ? 2 :
-            _mapPlan == null ? 0 : 5 + _mapPlan.Paths.Sum(path => 1 + 2 * path.NodeTypeIds.Length);
-        int size = 4 * (HeaderInts + TI.Count + TF.Count + TP.Count + CI.Count + CF.Count + pathInts + 1) + labelBytes.Length + (extraBytes != null ? 4 + extraBytes.Length : 0);
+        int mapInts = _mapTravel.HasValue ? 2 : 0;
+        int size = 4 * (HeaderInts + TI.Count + TF.Count + TP.Count + CI.Count + CF.Count + mapInts + 1) + labelBytes.Length + (extraBytes != null ? 4 + extraBytes.Length : 0);
         var buf = GC.AllocateUninitializedArray<byte>(size);
         int off = 0;
         void Copy<T>(ReadOnlySpan<T> xs) where T : unmanaged
@@ -335,18 +332,6 @@ public sealed partial class Observation
         Copy<float>(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(TP));
         Copy<int>(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(CI));
         Copy<float>(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(CF));
-        if (_mapPlan is { } plan)
-        {
-            Copy<int>([plan.MaxLength, plan.RawCount, plan.Paths.Count, plan.ElapsedMicroseconds, plan.FreeTravelUses]);
-            Span<int> pathLength = stackalloc int[1];
-            foreach (var path in plan.Paths)
-            {
-                pathLength[0] = path.NodeTypeIds.Length;
-                Copy<int>(pathLength);
-                Copy<int>(path.NodeTypeIds);
-                Copy<int>(path.RepresentativeNodeIds);
-            }
-        }
         if (_mapTravel is { } travel) Copy<int>([travel.BossNodeId, travel.FreeTravelUses]);
         Copy<int>(stackalloc int[] { labelBytes.Length });
         labelBytes.CopyTo(buf, off);

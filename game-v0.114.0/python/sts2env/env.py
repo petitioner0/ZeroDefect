@@ -13,7 +13,7 @@ from queue import Empty, SimpleQueue
 from time import perf_counter
 from typing import Any, Sequence
 
-from .protocol import FORMAT_MAP_PATHS, Obs, parse
+from .protocol import Obs, parse
 from .observation import EntityVocabulary
 
 REPO = Path(__file__).resolve().parents[2]
@@ -104,16 +104,11 @@ class Sts2Env:
         self.labels = labels
 
     def reset_run(self, character: str, ascension: int, seed: str, snapshots: bool = False, *,
-                  map_path_max_length: int | None = None, map_moves_only: bool = False, obs_format: int | None = None) -> Obs:
+                  obs_format: int | None = None) -> Obs:
         req = {"op": "reset", "mode": "run", "character": character, "ascension": ascension,
                "seed": seed, "labels": self.labels, "snapshots": snapshots}
-        if map_path_max_length is not None:
-            req["map_path_max_length"] = map_path_max_length
-            req["obs_format"] = FORMAT_MAP_PATHS
         if obs_format is not None:
             req["obs_format"] = obs_format
-        if map_moves_only:
-            req["map_moves_only"] = True
         self._proc.send(req)
         return parse(self._proc.recv())
 

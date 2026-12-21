@@ -1,4 +1,4 @@
-"""Combat/Resource PPO and a supervised Map learner on complete, terminal-rewarded game groups."""
+"""Combat and Resource PPO on complete, terminal-rewarded game groups."""
 from __future__ import annotations
 
 import tomllib
@@ -16,11 +16,9 @@ from .combat_sil import CombatReplayBuffer, CombatSILConfig, CombatSILStats, SIL
 from .decision_router import ModelRole, route_decision
 from .entity_models import CombatModel, ResourceModel
 from .group_rollout import GroupRollout, GroupRolloutCollector
-from .map_policy import MapPolicyModel
-from .map_training import MapSample, MapStats, MapTrainingConfig, adopted_samples, train_map
 from .ppo import clipped_policy_loss, gae
 from .ppo_inputs import PPOInputCache
-from .routed_rollout import EpisodeTrajectory, PolicyModel, PolicyVersions, RolloutPolicies, RolloutStep, MapMove, collate_ppo_steps
+from .routed_rollout import EpisodeTrajectory, PolicyModel, PolicyVersions, RolloutPolicies, RolloutStep, collate_ppo_steps
 
 PPO_ROLES = (ModelRole.COMBAT, ModelRole.RESOURCE)
 
@@ -89,7 +87,7 @@ class DecisionGAE:
     returns: np.ndarray
 
 
-def _chain_gae(steps: tuple[RolloutStep | MapMove, ...], indices: list[int], end: int, boot: float) -> DecisionGAE:
+def _chain_gae(steps: tuple[RolloutStep, ...], indices: list[int], end: int, boot: float) -> DecisionGAE:
     chain = tuple(steps[i] for i in indices)
     rewards = np.empty(len(chain), dtype=np.float32)
     discounts = np.empty_like(rewards)
@@ -124,15 +122,9 @@ def decision_gae(episode: EpisodeTrajectory) -> dict[ModelRole, list[DecisionGAE
     pending: dict[ModelRole, list[int]] = {role: [] for role in PPO_ROLES}
     combat = ModelRole.COMBAT
     for index, step in enumerate(steps):
-        if step.model == ModelRole.MAP:
-            continue
         pending[step.model].append(index)
         if step.battle_ended and pending[combat]:
             end = index + 1
-            # A map move has no PPO value. Fold it into the exit interval
-            # and bootstrap at the next real actor, never a path probability.
-            while end < len(steps) and steps[end].model == ModelRole.MAP:
-                end += 1
             exit_value = steps[end].old_value if end < len(steps) else boot
             targets[combat].append(_chain_gae(steps, pending[combat], end, exit_value))
             pending[combat].clear()
@@ -182,7 +174,7 @@ class PPOStats:
 class TrainingIteration:
     groups: tuple[GroupRollout, ...]
     versions: PolicyVersions
-    stats: dict[ModelRole, PPOStats | MapStats]
+    stats: dict[ModelRole, PPOStats]
     sil: CombatSILStats | None = None
 
     @property
@@ -194,29 +186,23 @@ class TrainingIteration:
 class RoutedPPOTrainer:
     """Optimize each model independently and publish the next cohort together."""
 
-    def __init__(self, combat: CombatModel, resource: ResourceModel, map_model: MapPolicyModel, *,
-                 config: RoutedPPOConfig = RoutedPPOConfig(), versions: PolicyVersions = PolicyVersions(0, 0, 0),
-                 map_training: MapTrainingConfig = MapTrainingConfig(),
+    def __init__(self, combat: CombatModel, resource: ResourceModel, *,
+                 config: RoutedPPOConfig = RoutedPPOConfig(), versions: PolicyVersions = PolicyVersions(0, 0),
                  seed: int | None = None, rollout_device: torch.device | str | None = None,
-                 map_rollout_device: torch.device | str | None = None, map_cuda_graphs: bool = False,
                  bf16: bool = False, frozen_roles: frozenset[ModelRole] = frozenset()) -> None:
         self.config = config
         self._rollout_device = rollout_device
-        self._map_rollout_device = map_rollout_device
-        self._map_cuda_graphs = map_cuda_graphs
         self.bf16 = bf16
-        self.map_training = map_training
-        self.map_samples = 0
-        self.frozen_roles = frozen_roles | (frozenset({ModelRole.MAP}) if map_training.frozen else frozenset())
-        self._models = {ModelRole.COMBAT: combat, ModelRole.RESOURCE: resource, ModelRole.MAP: map_model}
+        self.frozen_roles = frozen_roles
+        self._models = {ModelRole.COMBAT: combat, ModelRole.RESOURCE: resource}
+        self.training_source: dict | None = None
         for role in PPO_ROLES:
             cfg = config[role]
             if cfg.minibatch_size < 1 or cfg.epochs < 1:
                 raise ValueError(f"{role} 的 minibatch_size 和 epochs 必须为正数")
         self._optimizers = {role: torch.optim.Adam(model.parameters(), lr=config[role].learning_rate,
-                                                    eps=config[role].adam_eps) for role, model in self._models.items() if role in PPO_ROLES}
-        self._optimizers[ModelRole.MAP] = torch.optim.Adam(map_model.parameters(), lr=map_training.learning_rate)
-        seeds = np.random.SeedSequence(seed).spawn(4)
+                                                    eps=config[role].adam_eps) for role, model in self._models.items()}
+        seeds = np.random.SeedSequence(seed).spawn(len(PPO_ROLES) + 1)
         self._rngs = {role: np.random.default_rng(child) for role, child in zip(ModelRole, seeds)}
         self._sil_rng = np.random.default_rng(seeds[-1])
         self._combat_replay = CombatReplayBuffer(config.sil)
@@ -250,11 +236,9 @@ class RoutedPPOTrainer:
 
     def _capture(self, versions: PolicyVersions, previous: RolloutPolicies | None = None) -> RolloutPolicies:
         return RolloutPolicies(self._models[ModelRole.COMBAT], self._models[ModelRole.RESOURCE],
-                               self._models[ModelRole.MAP], versions, device=self._rollout_device,
-                               map_device=self._map_rollout_device, map_cuda_graphs=self._map_cuda_graphs, previous=previous,
+                               versions, device=self._rollout_device, previous=previous,
                                environment_discounts={role: (self.config[role].gamma, self.config[role].gae_lambda)
-                                                      for role in PPO_ROLES} |
-                                                     {ModelRole.MAP: (self.map_training.move_discount, 0.)})
+                                                      for role in PPO_ROLES})
 
     def run_iteration(self, collector: GroupRolloutCollector, game_seeds: Sequence[str], *,
                       character: str, ascension: int, policy_seed: int | None = None,
@@ -266,32 +250,7 @@ class RoutedPPOTrainer:
         stats = self.update(groups)
         return TrainingIteration(groups, self.policies.versions, stats, self.sil_stats)
 
-    def train_map_offline(self, rows: Sequence[MapSample], versions: PolicyVersions, *, curve=None) -> MapStats:
-        """Publish Map once. Do not advance the PPO, SIL, schedule or environment clocks."""
-        role = ModelRole.MAP
-        published = self.policies
-        if role in self.frozen_roles or versions != published.versions or not rows:
-            raise ValueError("离线训练需要可更新的 Map 和当前冻结快照采集的有效轨迹")
-        optimizer, rng = self._optimizers[role], self._rngs[role]
-        before = deepcopy(optimizer.state_dict())
-        rng_state = deepcopy(rng.bit_generator.state)
-        try:
-            stats = train_map(self._models[role], optimizer, rng, rows, self.map_training,
-                              bf16=self.bf16, epochs=self.map_training.offline_epochs, curve=curve)
-            next_versions = PolicyVersions(versions.combat, versions.resource, versions.map + 1)
-            policies = self._capture(next_versions, published)
-        except Exception:
-            rng.bit_generator.state = rng_state
-            self._models[role].load_state_dict(published._models[role].state_dict())
-            optimizer.load_state_dict(before)
-            optimizer.zero_grad(set_to_none=True)
-            raise
-        self._policies = policies
-        self._optimizer_steps[role] += stats.updates
-        self.map_samples += stats.samples
-        return stats
-
-    def update(self, groups: Sequence[GroupRollout]) -> dict[ModelRole, PPOStats | MapStats]:
+    def update(self, groups: Sequence[GroupRollout]) -> dict[ModelRole, PPOStats]:
         published = self.policies
         versions = published.versions
         episodes = []
@@ -300,15 +259,14 @@ class RoutedPPOTrainer:
         for group in groups:
             batch = group.batch
             if batch.versions != versions:
-                raise ValueError("PPO 更新需要当前发布的三模型采样版本")
+                raise ValueError("PPO 更新需要当前发布的采样版本")
             if len(batch.episodes) < 2:
                 raise ValueError("PPO 更新需要完整的 Group")
             for episode in batch.episodes:
                 reward = episode.terminal_reward
                 if reward is None or reward.policy_versions != versions or len(reward.group_results) != len(batch.episodes):
                     raise ValueError(f"轨迹 {episode.episode_id} 缺少当前版本的组内终局奖励")
-                if (any(step.policy_version != versions[step.model] for step in episode.steps)
-                        or any(plan.version != versions.map for plan in episode.map_plans)):
+                if any(step.policy_version != versions[step.model] for step in episode.steps):
                     raise ValueError(f"轨迹 {episode.episode_id} 混入其他策略版本")
                 episodes.append(episode)
 
@@ -334,7 +292,6 @@ class RoutedPPOTrainer:
                 reset_at = threshold
         stats = {}
         optimizer_states = {}
-        map_role = ModelRole.MAP
         rng_states = [deepcopy(rng.bit_generator.state) for rng in (*self._rngs.values(), self._sil_rng)]
         try:
             for role, chains in trajectories.items():
@@ -355,11 +312,6 @@ class RoutedPPOTrainer:
                 replay_stats = update_combat_sil(self._models[combat], self._optimizers[combat], historical, sil_config,
                                                  batches=batches, iteration=iteration, rng=self._sil_rng,
                                                  max_grad_norm=self.config.combat.max_grad_norm, bf16=self.bf16)
-            rows = [] if map_role in self.frozen_roles else [row for ep in episodes for row in adopted_samples(ep)]
-            if rows:
-                optimizer_states[map_role] = deepcopy(self._optimizers[map_role].state_dict())
-            stats[map_role] = train_map(self._models[map_role], self._optimizers[map_role], self._rngs[map_role],
-                                        rows, self.map_training, bf16=self.bf16)
             next_versions = PolicyVersions(**{role.value: versions[role] + int(stats[role].updates > 0)
                                                for role in ModelRole})
             next_policies = self._capture(next_versions, published) if next_versions != versions else published
@@ -375,7 +327,6 @@ class RoutedPPOTrainer:
                 self._optimizers[role].load_state_dict(optimizer_state)
                 self._optimizers[role].zero_grad(set_to_none=True)
             raise
-        self.map_samples += stats[map_role].samples
         self._policies = next_policies
         self._completed_iterations = iteration
         self._environment_interactions = next_interactions
@@ -480,15 +431,13 @@ class RoutedPPOTrainer:
                 "rng": {role.value: rng.bit_generator.state for role, rng in self._rngs.items()},
                 "sil_rng": self._sil_rng.bit_generator.state, "sil_credit": self._sil_credit,
                 "sil_stats": asdict(self.sil_stats) if self.sil_stats is not None else None,
-                "map_training": asdict(self.map_training), "map_samples": self.map_samples,
+                "training_source": self.training_source,
                 "sil_replay": self._combat_replay.state_dict()}
 
     def load_state_dict(self, state: dict) -> None:
         if RoutedPPOConfig.from_dict(state["ppo_config"]) != self.config:
             raise ValueError("检查点的 PPO/SIL 配置与训练器不一致")
-        if state["map_training"] != asdict(self.map_training):
-            raise ValueError("Map g2 training configuration mismatch")
-        self.map_samples = state["map_samples"]
+        self.training_source = state.get("training_source")
         self.frozen_roles = frozenset(ModelRole(role) for role in state.get("frozen_roles", ()))
         for role, model in self._models.items():
             saved_config = state["model_configs"][role.value]

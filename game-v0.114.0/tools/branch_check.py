@@ -99,7 +99,7 @@ def main():
     a = ap.parse_args()
     RESET["character"] = a.character
     blob = torch.load(a.ckpt, map_location="cpu", weights_only=False)
-    net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval().to(a.device)
+    net = PolicyValueNet(ModelConfig.from_checkpoint(blob["config"]["model"])).eval().to(a.device)
     load_state(net, blob["state"])
     rep = {"checks": [], "fails": 0}
 

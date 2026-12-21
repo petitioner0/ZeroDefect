@@ -161,7 +161,7 @@ python game-v0.114.0/tools/sync_remote_checkpoint.py root@HOST /path/to/run/snap
 
 `evaluation.act2_clear_gate_threshold` 可在第二幕三胜门槛阶段继续监测第二幕 Boss 通过率。完整检查点评估达到该比例后，下一轮使用 `reward.require_act2_clear`。通过率使用进入第三幕或通关的局数除以全部评估局数。
 
-`reward.max_act2_boss_remaining_hp_ratio` 启用第二幕 Boss 血量门槛。击败该 Boss，或战败结算时的剩余血量不超过开场最大血量合计乘以该比例，沿用原终局回报。其余终局回报为 `-1`。同时配置 `evaluation.act2_clear_gate_threshold` 时，达到评估阈值的检查点会切换到抵达第三幕门槛。
+`reward.max_act2_boss_remaining_hp_ratio` 启用第二幕 Boss 血量门槛。击败该 Boss，或战败结算时的剩余血量不超过开场最大血量合计乘以该比例，可获得组内排名回报。两个有血量记录的 Boss 战败局如果停在同一楼层，剩余血量比例较低的一局排名更高。未达血量门槛的终局回报为 `-1`。同时配置 `evaluation.act2_clear_gate_threshold` 时，达到评估阈值的检查点会切换到抵达第三幕门槛。
 
 | 里程碑 | 达成条件 |
 | --- | --- |

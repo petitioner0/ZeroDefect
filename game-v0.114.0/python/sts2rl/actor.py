@@ -686,7 +686,6 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 spec["seed"] = grp["seed"]; spec["grp"] = cfg.run_group; grp["left"] -= 1
             a = int(rng.choice(len(start_p), p=start_p)) if start_p[0] < 1 else 0
             req = {"op": "reset", "mode": "run", "snapshots": True,
-                   "map_path_max_length": cfg.model.strategic_path_length,
                    **{k: v for k, v in spec.items() if k != "grp"}}
             req.update(cfg.cut_flags())         # 局面重复截断、跨回合无进展判输（引擎 RunSession.LoopCut、StallTurns）
             req.update(bonus_flags)             # 训练加血（铁甲战士决策记录第 24 条），关闭时为空

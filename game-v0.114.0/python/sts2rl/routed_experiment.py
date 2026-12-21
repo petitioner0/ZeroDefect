@@ -15,8 +15,6 @@ import torch
 from sts2env.gamever import GAME_VERSION
 
 from .entity_models import CombatModel, EntityModelConfig, ResourceModel
-from .map_policy import MapPolicyConfig
-from .map_training import MapTrainingConfig
 from .plateau import PlateauSchedule, ScheduleConfig
 from .routed_rollout import RolloutOptions
 from .routed_trainer import RoutedPPOConfig, RoutedPPOTrainer
@@ -45,18 +43,14 @@ def _model_default(model: type[CombatModel] | type[ResourceModel]) -> EntityMode
 class ModelsConfig:
     combat: EntityModelConfig = field(default_factory=lambda: _model_default(CombatModel))
     resource: EntityModelConfig = field(default_factory=lambda: _model_default(ResourceModel))
-    map: MapPolicyConfig = MapPolicyConfig()
 
     @classmethod
     def from_dict(cls, data: dict) -> ModelsConfig:
         values = dict(data)
-        shared = {}
-        if "strategic_path_conditioning" in values:
-            shared["strategic_path_conditioning"] = values.pop("strategic_path_conditioning")
         defaults = cls()
-        combat = CombatModel._config_from_dict(asdict(defaults.combat) | shared | values.pop("combat", {}))
-        resource = ResourceModel._config_from_dict(asdict(defaults.resource) | shared | values.pop("resource", {}))
-        return cls(combat=combat, resource=resource, map=MapPolicyConfig(**values.pop("map", {})), **values)
+        combat = CombatModel._config_from_dict(asdict(defaults.combat) | values.pop("combat", {}))
+        resource = ResourceModel._config_from_dict(asdict(defaults.resource) | values.pop("resource", {}))
+        return cls(combat=combat, resource=resource, **values)
 
 
 @dataclass(frozen=True)
@@ -86,8 +80,6 @@ class RuntimeConfig:
     device: str = "cuda:0"
     threads: int = 1
     bf16: bool = False
-    map_rollout_device: str | None = None
-    map_cuda_graphs: bool = False
 
     def __post_init__(self) -> None:
         if self.threads < 1:
@@ -143,7 +135,6 @@ class ExperimentConfig:
     game: GameConfig = GameConfig()
     models: ModelsConfig = field(default_factory=ModelsConfig)
     rollout: ExperimentRolloutConfig = ExperimentRolloutConfig()
-    map_training: MapTrainingConfig = MapTrainingConfig()
     ppo: RoutedPPOConfig = RoutedPPOConfig()
     reward: TerminalRewardConfig = TerminalRewardConfig()
     schedule: ScheduleConfig = ScheduleConfig()
@@ -157,13 +148,10 @@ class ExperimentConfig:
         ppo = dict(values.pop("ppo", {}))
         if "sil" in values:
             ppo["sil"] = ppo.get("sil", {}) | values.pop("sil")
-        runtime = dict(values.pop("runtime", {}))
-        runtime.pop("checkpoint_every", None)  # Legacy TOMLs and schema 2 checkpoints.
         return cls(game=GameConfig(**values.pop("game", {})), models=ModelsConfig.from_dict(values.pop("models", {})),
-                   map_training=MapTrainingConfig(**values.pop("map_training", {})),
                    rollout=ExperimentRolloutConfig(**values.pop("rollout", {})), ppo=RoutedPPOConfig.from_dict(ppo),
                    reward=TerminalRewardConfig(**values.pop("reward", {})), schedule=ScheduleConfig.from_dict(values.pop("schedule", {})),
-                   runtime=RuntimeConfig(**runtime), evaluation=EvaluationConfig(**values.pop("evaluation", {})),
+                   runtime=RuntimeConfig(**values.pop("runtime", {})), evaluation=EvaluationConfig(**values.pop("evaluation", {})),
                    checkpoint=CheckpointConfig(**values.pop("checkpoint", {})), **values)
 
     @classmethod
@@ -183,7 +171,6 @@ class ExperimentProgress:
     evaluation_pending: bool = False
     last_evaluation: dict | None = None
     evaluation_step_threshold: int | None = None
-    last_map_offline: dict | None = None
 
 
 def save_experiment(path: Path, config: ExperimentConfig, trainer: RoutedPPOTrainer, schedule: PlateauSchedule,
@@ -192,7 +179,7 @@ def save_experiment(path: Path, config: ExperimentConfig, trainer: RoutedPPOTrai
     rng_state = {"experiment": rng.getstate(), "python": random.getstate(), "torch": torch.get_rng_state(),
                  "numpy": (np_algorithm, np_words.tolist(), *np_rest),
                  "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else []}
-    state = trainer.state_dict() | {"checkpoint_schema": 3, "experiment_config": asdict(config),
+    state = trainer.state_dict() | {"checkpoint_schema": 4, "experiment_config": asdict(config),
                                    "scheduler": schedule.state_dict(), "progress": asdict(progress),
                                    "reward_alpha": progress.reward_alpha, "rng_state": rng_state,
                                    "vocabulary_hash": vocabulary_hash}
@@ -204,58 +191,28 @@ def copy_experiment(source: Path, destination: Path) -> None:
         _atomic_write(destination, lambda file: copyfileobj(checkpoint, file))
 
 
-def _atomic_write(path: Path, write) -> None:
+def _atomic_write(path: Path, write, *, overwrite: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as file:
             temp = Path(file.name)
             write(file)
-        os.replace(temp, path)
+        if overwrite:
+            os.replace(temp, path)
+        else:
+            # Publish the complete temporary file only if the destination is still absent.
+            os.link(temp, path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
 
 
-def read_experiment(path: Path, *, migrate_map: bool = False) -> dict:
+def read_experiment(path: Path) -> dict:
     state = torch.load(path, weights_only=True, map_location="cpu")
-    if migrate_map and state.get("checkpoint_schema") == 2:
-        # Keep the actor configs, parameters, optimizer slots and random streams.
-        # A new planner must not inherit the old policy's scores or pending eval.
-        config = state["experiment_config"]
-        config["models"]["map"] = {}
-        config["schedule"].pop("map", None)
-        config["map_training"] = {"move_discount": config["ppo"]["map"]["gamma"]}
-        for ppo in (state["ppo_config"], config["ppo"]):
-            for key in ("map", "gamma_plan", "lambda_plan", "virtual_policy_loss_weight", "virtual_value_loss_weight"):
-                ppo.pop(key, None)
-        return state
-    if state.get("checkpoint_schema") == 3 and "map_replay" in state:
-        # Early g2 checkpoints carry a compressed FIFO. Only keep its training counter.
-        state["map_samples"] = state.pop("map_replay")["samples"]
-        for key in ("capacity", "updates_per_interval", "update_interval"):
-            state["map_training"].pop(key, None)
-        settings = asdict(MapTrainingConfig(**state["map_training"]))
-        state["map_training"] = settings
-        state["experiment_config"]["map_training"] = dict(settings)
-    if state.get("checkpoint_schema") != 3:
-        raise ValueError("Map g2 requires schema 3. To import Combat/Resource use train_routed.py --reinitialize-map")
-    # Upgrade both copies before the trainer checks config equality on resume.
-    for models in (state["experiment_config"]["models"], state["model_configs"]):
-        if models["map"].get("objective") == "current_act":
-            models["map"]["objective"] = "remaining_mean"
+    if state.get("checkpoint_schema") != 4:
+        raise ValueError("双模型需要格式 4 的检查点。请先运行 migrate_routed_checkpoint.py")
     return state
-
-
-def reset_map_state(state: dict, trainer: RoutedPPOTrainer) -> None:
-    fresh = trainer.state_dict()
-    for key in ("models", "model_configs", "optimizers", "optimizer_steps", "rng", "versions"):
-        state[key]["map"] = fresh[key]["map"]
-    for key in ("map_training", "map_samples"):
-        state[key] = fresh[key]
-    state["progress"].update(last_evaluation=None, evaluation_pending=False, evaluation_step_threshold=None,
-                             best_win_rate=None, last_backup_at=None, last_map_offline=None)
-    state["checkpoint_schema"] = 3
 
 
 def restore_experiment(state: dict, trainer: RoutedPPOTrainer, schedule: PlateauSchedule, rng: random.Random,

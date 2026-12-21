@@ -76,19 +76,6 @@ def squash(x: np.ndarray) -> np.ndarray:
     return np.sign(x) * np.log1p(np.minimum(np.abs(x), 1e4))
 
 
-def _join_path_types(parts: list[tuple[int, np.ndarray | None]]) -> np.ndarray | None:
-    width = max((ids.shape[1] for _, ids in parts if ids is not None), default=0)
-    if width == 0:
-        return None
-    result = np.zeros((sum(count for count, _ in parts), width), np.int32)
-    start = 0
-    for count, ids in parts:
-        if ids is not None:
-            result[start:start + len(ids), :ids.shape[1]] = ids
-        start += count
-    return result
-
-
 @dataclass
 class Batch:
     """B 为步数，S 为整批记录总数，C 为候选总数，K 为最大核心数，M 为最大候选数。"""
@@ -154,8 +141,6 @@ class Batch:
     orc_sub: np.ndarray = None        # [O]
     orc_w: np.ndarray = None          # [O]
     attend: bool = False              # 组批时是否按局外帧扩展注意力（决策记录 262），网络前向时与 ModelConfig.macro_attend 核对
-    path_rows: np.ndarray | None = None
-    path_types: np.ndarray | None = None
 
     def to(self, device):
         import torch
@@ -182,7 +167,6 @@ class Ragged:
     cand_feats: np.ndarray    # [ΣM, 4]
     cand_off: np.ndarray      # [N+1]
     mode: np.ndarray | None = None   # [N] 对局模式：0 战斗课程，1 整局（由采集进程填写）
-    path_types: np.ndarray | None = None  # [ΣM, L]，仅节点类型 ID，0 为填充
 
     def __len__(self) -> int:
         return self.header.shape[0]
@@ -195,8 +179,6 @@ class Ragged:
                       np.concatenate([o.tok_priv for o in obs_list]), np.cumsum(tl),
                       np.concatenate([o.cand_ints for o in obs_list]), np.concatenate([_pad_cf(o.cand_feats) for o in obs_list]), np.cumsum(cl))
         r.mode = np.zeros(len(obs_list), np.int64) if mode is None else np.asarray(mode, np.int64)
-        r.path_types = _join_path_types([(o.num_actions, o.map_paths.model_types if o.map_paths is not None else None)
-                                         for o in obs_list])
         return r
 
     def modes(self) -> np.ndarray:
@@ -214,8 +196,7 @@ class Ragged:
                       np.concatenate([p.tok_ints for p in parts]), np.concatenate([p.tok_feats for p in parts]),
                       np.concatenate([p.tok_priv for p in parts]), offs("tok_off"),
                       np.concatenate([p.cand_ints for p in parts]), np.concatenate([_pad_cf(p.cand_feats) for p in parts]), offs("cand_off"),
-                      np.concatenate([p.modes() for p in parts]),
-                      _join_path_types([(len(p.cand_ints), p.path_types) for p in parts]))
+                      np.concatenate([p.modes() for p in parts]))
 
     def drop_kind(self, kind: int) -> "Ragged":
         """去掉某一类记录（如类型 17 的整局预生成内容），头部记录数与偏移量随之改。只用于每步排在最后输出的类型（引擎最后才写它们），
@@ -241,8 +222,7 @@ class Ragged:
         tp, _ = take(self.tok_priv, self.tok_off)
         ci, co = take(self.cand_ints, self.cand_off)
         cf, _ = take(self.cand_feats, self.cand_off)
-        paths = take(self.path_types, self.cand_off)[0] if self.path_types is not None else None
-        return Ragged(self.header[idx], ti, tf, tp, to, ci, cf, co, self.modes()[idx], paths)
+        return Ragged(self.header[idx], ti, tf, tp, to, ci, cf, co, self.modes()[idx])
 
 
 CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界
@@ -339,13 +319,6 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
     cf = squash(r.cand_feats).astype(np.float32)
     tf[r.tok_ints[:, 0] == TokenKind.POTION, 0] = 0
     cf[r.cand_ints[:, 0] == ActionKind.PICK_BUNDLE, 0] = 0
-    path_rows = path_types = None
-    if r.path_types is not None:
-        rows = np.flatnonzero(r.path_types[:, 0])
-        if len(rows):
-            ids = r.path_types[rows]
-            width = int(np.count_nonzero(ids, axis=1).max())
-            path_rows, path_types = rows, ids[:, :width].astype(np.int64)
     return Batch(r.tok_ints.astype(np.int64), tf, pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
                  core_idx, core_mask, r.cand_ints.astype(np.int64), cf, step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
@@ -360,7 +333,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
                  glob_v19=_v19_feats(r, step_t, glob_tok),
                  gain_tok=(gt := np.flatnonzero((r.tok_ints[:, 0] == TokenKind.OPTION) & (r.tok_feats[:, 15] > 0))),
                  gain_id=np.rint(r.tok_feats[gt, 15]).astype(np.int64),
-                 enc_src=enc, enc_dst=enc_dst, attend=bool(attend), path_rows=path_rows, path_types=path_types)
+                 enc_src=enc, enc_dst=enc_dst, attend=bool(attend))
 
 
 def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:

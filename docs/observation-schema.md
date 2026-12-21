@@ -1,6 +1,6 @@
 # 公开观测格式 32
 
-《Slay the Spire 2》v0.114.0 的六个角色都默认使用格式 32。C# 从当前游戏状态和 `Decision.Choices` 直接编码，Python 的 `Sts2Env` 和 `VecEnv` 解码为 `Obs`。三策略分别从传输帧提取自己的 Observation。 [三策略观测](policy-observations.md)
+《Slay the Spire 2》v0.114.0 的六个角色都默认使用格式 32。C# 从当前游戏状态和 `Decision.Choices` 直接编码，Python 的 `Sts2Env` 和 `VecEnv` 解码为 `Obs`。Combat 和 Resource 分别从传输帧提取角色观测。 [双模型观测](policy-observations.md)
 
 ## Python 接口
 
@@ -8,29 +8,23 @@
 | --- | --- |
 | `obs.combat: CombatObservation \| None` | 回合、当前与最大能量、星、球位、箭位与可用箭数量。我方和敌方生物的 HP、MaxHP、格挡、存活、可被击中、当前阶段与复活状态。已显示的能力、意图、充能球和战斗牌区。用 `cards_in(Zone.HAND)` 等方法取某个区域的牌。 |
 | `obs.resources: ResourceObservation` | 角色 ID、HP、MaxHP、金币、进阶、永久牌组、遗物与动态计数器、药水和栏位容量。每张牌各有一条记录，同名卡的数量可以按区域计数。 |
-| `obs.map: MapObservation` | 当前幕、楼层、公开 Boss 的内容 ID、节点 DAG 和访问标记。格式 32 在地图决策和先古遗物选择时提供 `boss_node_id` 和 `free_travel_uses`。格式 31 地图决策提供 `path_stats`。 |
-| `obs.actions: tuple[ActionCandidate, ...]` | 动作类型、当前帧的候选行号、来源和目标实例引用，以及非实体选项的内容 ID。格式 31 的 `MAP_MOVE` 候选另带 `path`。实际参数包括商店标价、卡包编号、占卜格坐标和工具。 |
+| `obs.map: MapObservation` | 当前幕、楼层、Boss 内容 ID、永久连线及访问标记。公开地图存在时，`free_travel_uses` 表示当前可用的飞靴次数。地图决策和先古遗物选择带最终 Boss 节点 ID。 |
+| `obs.actions: tuple[ActionCandidate, ...]` | 动作类型、当前帧的候选行号、来源和目标实例引用，以及非实体选项的内容 ID。实际参数包括商店标价、卡包编号、占卜格坐标和工具。 |
 | `env.entity_vocabulary(): EntityVocabulary` | 使用引擎词表和别名，在诊断名称与整数 ID 之间查询。`env.vocab()` 继续返回按 ID 排列的名称列表。 |
 
 `ContentId` 是离散词表索引。卡牌、遗物、药水、敌人、能力、意图、附魔和其他内容沿用 `Vocab.cs` 的编号。已有行号和别名保持稳定。0 表示缺省或填充，1 表示未知。可选的诊断标签与词表名称不会进入模型。
 
 `InstanceId` 是本帧实体记录行。`obs.entity(instance_id)` 给出该行的内容 ID、区域、所属对象和附加内容 ID。同一帧的同名卡可以有不同实例引用。组批用引用取对应实体表示，词表嵌入使用内容 ID。Resource 的 Tokenizer 用卡包编号找到整包实体。
 
-执行候选时调用 `env.step(candidate.action_index)`。独立地图策略可以通过 `env.step_map_node(plan.path.next_node_id)` 提交首跳 ID。下一帧重新读取候选和实体引用。候选行号与 `Decision.Choices` 顺序一一对应。
+执行候选时调用 `env.step(candidate.action_index)`。按真实节点 ID 操作的客户端可用 `env.step_map_node(node_id)`。训练通过候选原行执行地图动作。下一帧重新读取候选和实体引用。候选行号与 `Decision.Choices` 顺序一一对应。
 
-格式 32 的先古遗物事件使用头部索引 18、19、20 分别记录遗物选择标记、最终 Boss 节点 ID 和飞靴次数。`obs.ancient_relic_offer` 为真时，节点的 `selectable` 标记给出规划可用的首跳，`obs.actions` 仍由事件的实际候选组成。
+格式 32 的先古遗物事件使用头部索引 18、19、20 分别记录遗物选择标记、最终 Boss 节点 ID 和飞靴次数。`obs.ancient_relic_offer` 为真时，节点的 `selectable` 标记给出可到达的下一节点，`obs.actions` 仍由事件的实际候选组成。
 
-## 地图完整路径
+## 地图拓扑与合法动作
 
-`MapNode` 提供幕内稳定的 `node_id`、词表中的 `node_type_id`、`layer` 和 `successor_ids`。稳定 ID 由行列坐标组成，独立于本帧实体行。`successor_ids` 包括前往 Boss 的必经连线。飞靴当前可用时，`free_travel_successor_ids(node)` 给出同一下一层的额外连线，每走一次消耗一格 `free_travel_uses`。路径规划依据当前公开地图和可用次数。
+`MapNode` 提供幕内稳定的 `node_id`、内容类型 ID、层号和永久后继 `successor_ids`。节点 ID 由坐标组成，与帧内实体行号独立。永久边包括强制的 Boss 连线。飞靴可用时，引擎按当前状态额外生成合法移动候选，用同样的来源行引用下一真实节点。一次 `MAP_MOVE` 只进入该节点。
 
-格式 32 提供合法首跳和构造路线所需的公开图。Python 策略逐步选择节点，按 `(next_node_id, 完整节点类型序列)` 定义完整动作。双 Boss 时路径经过第一位 Boss，在第二位 Boss 完成。执行首跳之后，到达下一地图决策时重新规划。
-
-历史格式 31 的 `action.path` 包含 `node_type_ids`、`length`、`valid_mask`、`next_node_id` 和 `representative_node_ids`，用于完整枚举对照。DFS 按真实节点 ID 升序保留每个等价键首次遇到的代表路径。
-
-格式 31 的 `map_path_max_length` 默认为 32，可在 `Sts2Env.reset_run` 或原始 `reset` 请求中设置。`path_stats` 给出压缩前后数量、配置上限和引擎耗时。格式 32 训练的完整路径长度上限由 `MapPolicyConfig.path_max_length` 设置。
-
-标准地图在游戏生成阶段已通过 `MapPathPruning` 清理同起终点、同类型序列的重复分叉段。`tools/bench_map_paths.py` 对生成完的公开地图复核两种计数。`compressed` 使用正式等价键，`type_only` 只统计不同的完整类型序列。两者的差值 `preserved_by_next_node` 是因首跳不同而单独保留的候选数。
+当前幕有已生成的地图时，商店、奖励、篝火和事件等决策也包含地图。生成之前没有节点记录，先古遗物等事件照常提供实际候选。
 
 ## 保留的公开信息
 
@@ -54,14 +48,12 @@
 
 ## 二进制与兼容
 
-格式 32 的负载依次为 34 个 int32 头字段、`[n, 5]` 实体整数、`[n, 30]` 实体 float32、`[m, 5]` 候选整数、`[m, 3]` 候选 float32、地图决策专用的两个 int32，以及带长度前缀的 UTF-8 标签和可选附加数据。地图决策的两个 int32 依次为最终 Boss 真实节点 ID 和当前可用飞靴次数。地图记录数值列 0–5 为行、列、已访问、可选、当前、子节点数，后续是永久后继的坐标对。每个 `MAP_MOVE` 通过来源实体引用定位合法下一节点。
+格式 32 的负载依次为 34 个 int32 头字段、`[n, 5]` 实体整数、`[n, 30]` 实体 float32、`[m, 5]` 候选整数、`[m, 3]` 候选 float32、地图决策专用的两个 int32，以及带长度前缀的 UTF-8 标签和可选附加数据。地图决策的两个 int32 依次为最终 Boss 真实节点 ID 和当前可用飞靴次数。地图记录数值列 0–5 为行、列、已访问、可选、当前、子节点数，后续是永久后继的坐标对。每个 `MAP_MOVE` 通过来源实体引用定位合法下一节点。全局记录数值列 19 提供当前可用飞靴次数，供地图段以外的页面读取。
 
 第二幕 Boss 战败的格式 32 终局帧用全局记录的数值列 17 和 18 保存结算时的 Boss 剩余血量与开场最大血量合计。最大血量为 0 表示该帧没有这项记录。
 
 格式 32 的奖励牌通过所属记录指向各自的奖励组。事件公开数值另以类型 21 的实体记录发出，内容为 `EVENTPARAM:*` ID，数值列 0 为当前值，所属记录指向事件选项。遗物数值列 6 标记跨房间有效的显示计数。生物数值列 9 标记是否提供了公开阶段，阶段值见列 8。
 
-显式请求 `obs_format: 31` 可获取旧路径区段。它的 5 个 int32 依次为配置上限、压缩前数量、压缩后数量、枚举耗时（微秒）和飞靴次数，之后按动作行写入有效长度、类型 ID 序列和代表路径节点 ID 序列。Python 对旧格式仍解码这些字段。
+NumPy 解码保留既有宽度，候选尾部、`tok_priv` 和头部历史预测列填零。Python 支持诊断格式 12–30 和当前格式 32，公开视图支持格式 30 和 32。双模型整局采样使用格式 32。
 
-NumPy 解码保留既有宽度，候选尾部、`tok_priv` 和头部历史预测列填零。Python 可以解析格式 12 至 32，公开视图支持格式 30 至 32。三模型采样的规划器使用格式 32。
-
-`labels`、`snapshots` 和独立的状态调试命令仍可用于诊断、回放和课程。快照可能含有存档随机状态。`Ragged` 收集公开状态数组和路径类型序列。旧检查点可载入其他兼容权重，内容投影及其优化器槽被丢弃。使用新输入后，旧策略的分数和行为可能变化。旧的地图动作带按原格式重放，完整路径蒸馏样本须用格式 31 采集。
+`labels`、`snapshots` 和独立的状态调试命令用于诊断、回放和课程。快照可能含有存档随机状态。

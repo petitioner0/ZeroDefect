@@ -16,7 +16,7 @@ from sts2env import Obs
 from .decision_router import ModelRole
 from .entity_models import CombatModel, collate_entity_observations
 from .precision import network_precision
-from .routed_rollout import EpisodeTrajectory, PathContext, PolicyVersions, RolloutStep, collate_path_contexts, validate_recorded_actions
+from .routed_rollout import EpisodeTrajectory, PolicyVersions, RolloutStep, validate_recorded_actions
 from .terminal_reward import GameResult, TerminalReward
 
 
@@ -82,7 +82,9 @@ class CombatReplayBuffer:
             terminal = episode.terminal_reward
             if terminal is None or episode.termination != "game_over":
                 raise ValueError("Combat SIL 回放需要完整游戏的终局奖励")
-            rank = 1 + sum(result.rank_key > terminal.result.rank_key for result in terminal.group_results)
+            rank = terminal.group_rank
+            if rank is None:
+                rank = 1 + sum(result.rank_key > terminal.result.rank_key for result in terminal.group_results)
             historical_return = 0.0
             returns = []
             for step in reversed(episode.steps):
@@ -104,8 +106,7 @@ class CombatReplayBuffer:
             arrays = (obs.header, obs.tok_ints, obs.tok_feats, obs.cand_ints, obs.cand_feats[:, :3])
             shapes = tuple((array.shape, array.dtype.str) for array in arrays)
             payload = compress(b"".join(array.tobytes() for array in arrays), level=1)
-            samples.append((step.episode_id, shapes, payload, obs.wire_bytes, step.strategic_path.node_type_ids,
-                            step.strategic_path.valid_mask, bytes(step.candidate_mask), step.action_index,
+            samples.append((step.episode_id, shapes, payload, obs.wire_bytes, bytes(step.candidate_mask), step.action_index,
                             step.old_log_prob, step.old_value, step.environment_step, step.model_step, step.policy_version,
                             sample.historical_return, sample.group_rank, sample.collected_iteration))
         return {"outcomes": outcomes, "samples": samples}
@@ -118,7 +119,7 @@ class CombatReplayBuffer:
                                 "policy_versions": PolicyVersions(**record["policy_versions"])}
             outcomes[episode_id] = TerminalReward(**outcome)
         samples = deque(maxlen=self.config.buffer_capacity)
-        for (episode_id, shapes, packed, wire_bytes, ids, mask, candidates, action, log_prob, value,
+        for (episode_id, shapes, packed, wire_bytes, candidates, action, log_prob, value,
              env_step, model_step, version, historical_return, rank, iteration) in state["samples"]:
             payload = decompress(packed)
             offset = 0
@@ -131,7 +132,7 @@ class CombatReplayBuffer:
             header, tok_ints, tok_feats, cand_ints, cand_feats = arrays
             obs = Obs(header, tok_ints, tok_feats, np.broadcast_to(np.float32(0), (len(tok_ints), 2)),
                       cand_ints, cand_feats, wire_bytes=wire_bytes)
-            step = RolloutStep(obs, PathContext(ids, mask), candidates, action, log_prob, value, ModelRole.COMBAT,
+            step = RolloutStep(obs, candidates, action, log_prob, value, ModelRole.COMBAT,
                                episode_id, env_step, model_step, version)
             samples.append(CombatExperience(step, outcomes[episode_id], historical_return, rank, iteration))
         self._samples = samples
@@ -184,13 +185,11 @@ def update_combat_sil(model: CombatModel, optimizer: torch.optim.Adam, historica
         samples = [historical[i] for i in rng.choice(len(historical), size=batch_size, replace=False)]
         steps = [sample.step for sample in samples]
         inputs = collate_entity_observations([step.observation for step in steps], device=device)
-        path = (collate_path_contexts([step.strategic_path for step in steps], model.config.strategic_path_length, device)
-                if model.config.strategic_path_conditioning else None)
         validate_recorded_actions(steps, inputs.candidate_mask)
         actions = torch.tensor([step.action_index for step in steps], device=device)
         returns = torch.tensor([sample.historical_return for sample in samples], device=device, dtype=torch.float32)
         with network_precision(device, bf16):
-            logits, values = model.score(inputs, path)
+            logits, values = model.score(inputs)
         log_prob = Categorical(logits=logits.float()).log_prob(actions)
         policy_loss, value_loss, active = sil_losses(log_prob, values.float(), returns)
         policy_scalar, value_scalar, count = torch.stack((policy_loss.detach(), value_loss.detach(), active.sum())).tolist()

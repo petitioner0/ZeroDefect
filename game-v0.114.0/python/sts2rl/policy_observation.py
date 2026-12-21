@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 from sts2env.observation import _node_id
-from sts2env import ActionCandidate, ActionKind, DecisionKind, MapObservation, NodeId, Obs, TokenKind, Zone
+from sts2env import ActionCandidate, ActionKind, DecisionKind, Obs, TokenKind, Zone
+from .map_gnn import MapTopology
 
 
 class Context(IntEnum):
@@ -15,8 +16,7 @@ class Context(IntEnum):
     PLAYER = 19
     FIRST_BOSS = 20
     SECOND_BOSS = 21
-    CURRENT_PATH = 22
-    FUTURE_PATH = 23
+    # Keep used context rows at their schema 3 indices for Combat weight transfer.
     SELECTED = 24
     SHOP = 25
     REWARD = 26
@@ -26,7 +26,6 @@ class Context(IntEnum):
     REVEALED_ITEM = 30
     FACING_LEFT = 31
     FACING_RIGHT = 32
-    # 33 and 34 are retired. Keep all other context IDs stable for the PPO models.
     MAP_GRAPH = 35
     SELECTABLE = 36  # Base for one variant per Zone.
     PAGE = 56       # Base for one variant per DecisionKind and RoomType.
@@ -44,7 +43,6 @@ class Entity:
     numbers: tuple[float, ...] = ()
     ref: int = -1
     owner: int = -1
-    distance: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,11 +180,6 @@ def _selection(frame: _Frame) -> tuple[Entity, ...]:
     return tuple(tokens)
 
 
-def _path(nodes: tuple[int, ...]) -> tuple[Entity, ...]:
-    return tuple(Entity("path", content, Context.CURRENT_PATH if i == 0 else Context.FUTURE_PATH, distance=i)
-                 for i, content in enumerate(nodes))
-
-
 def _player_state_features(obs: Obs) -> tuple[float, int, int, int]:
     hp, max_hp = obs.hp, obs.max_hp
     deck = (obs.tok_ints[:, 0] == TokenKind.CARD) & (obs.tok_ints[:, 2] == Zone.DECK)
@@ -201,10 +194,9 @@ class CombatObservation:
     battle: tuple[Entity, ...]
     selection: tuple[Entity, ...]
     actions: tuple[Candidate, ...]
-    strategic_path: tuple[Entity, ...]
 
     @classmethod
-    def from_frame(cls, obs: Obs, strategic_path: tuple[int, ...] = ()) -> CombatObservation:
+    def from_frame(cls, obs: Obs) -> CombatObservation:
         if obs.decision != DecisionKind.COMBAT and not (
             obs.decision == DecisionKind.CARD_SELECT and obs.in_combat
         ):
@@ -253,8 +245,7 @@ class CombatObservation:
                 resources.extend(_relic(row, combat=True))
             elif row.kind == TokenKind.POTION and row.zone == Zone.ALLY:
                 resources.append(row.token("potion"))
-        return cls(state, tuple(resources), tuple(battle), _selection(frame), tuple(map(_candidate, frame.actions)),
-                   _path(strategic_path))
+        return cls(state, tuple(resources), tuple(battle), _selection(frame), tuple(map(_candidate, frame.actions)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,11 +254,12 @@ class ResourceObservation:
     inventory: tuple[Entity, ...]
     page: tuple[Entity, ...]
     actions: tuple[Candidate, ...]
-    strategic_path: tuple[Entity, ...]
+    topology: MapTopology | None = None
+    node_refs: tuple[int, ...] = ()
 
     @classmethod
-    def from_frame(cls, obs: Obs, strategic_path: tuple[int, ...] = ()) -> ResourceObservation:
-        if obs.decision in {DecisionKind.COMBAT, DecisionKind.MAP, DecisionKind.GAME_OVER, DecisionKind.STUCK} or (
+    def from_frame(cls, obs: Obs) -> ResourceObservation:
+        if obs.decision in {DecisionKind.COMBAT, DecisionKind.GAME_OVER, DecisionKind.STUCK} or (
             obs.decision == DecisionKind.CARD_SELECT and obs.in_combat
         ):
             raise ValueError("Resource 观测需要资源或战斗外选牌决策")
@@ -275,11 +267,24 @@ class ResourceObservation:
         g = frame.global_row.values
         inventory = _inventory(frame)
         state = frame.global_row.token(
-            "state", (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], *_player_state_features(obs)),
+            "state", (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], *_player_state_features(obs),
+                      obs.map_free_travel_uses),
             context=Context.PAGE + obs.decision * ROOM_TYPES + int(g[14]),
         )
         page, actions = _resource_page(frame, obs.decision)
-        return cls(state, (*_campaign(frame, obs), *inventory), page, actions, _path(strategic_path))
+        topology = MapTopology.from_frame(obs)
+        nodes, refs = [], {}
+        for row in frame.rows:
+            if row.kind != TokenKind.MAP_NODE:
+                continue
+            f = row.values
+            refs[_node_id((int(f[0]), int(f[1])))] = row.ref
+            nodes.append(row.token("node", tuple(f[:5]), context=Context.MAP_GRAPH))
+            if row.aux:
+                nodes.append(row.attachment("quest", row.aux))
+            nodes.extend(child.token("quest") for child in frame.by_owner.get(row.ref, ()))
+        node_refs = tuple(refs[node.node_id] for node in topology.nodes) if topology is not None else ()
+        return cls(state, (*_campaign(frame, obs), *inventory), (*page, *nodes), actions, topology, node_refs)
 
 
 def _resource_page(frame: _Frame, decision: DecisionKind) -> tuple[tuple[Entity, ...], tuple[Candidate, ...]]:
@@ -361,53 +366,3 @@ def _resource_page(frame: _Frame, decision: DecisionKind) -> tuple[tuple[Entity,
             action = replace(action, source=cells[original.cell])
         actions.append(action)
     return tuple(tokens), tuple(actions)
-
-
-@dataclass(frozen=True, slots=True)
-class MapPolicyObservation:
-    state: Entity
-    inventory: tuple[Entity, ...]
-    nodes: tuple[Entity, ...]
-    map: MapObservation
-    legal_nodes: tuple[NodeId, ...]
-
-    @classmethod
-    def from_frame(cls, obs: Obs) -> MapPolicyObservation:
-        state, inventory, nodes, legal, _, _ = project_map_tokens(obs)
-        return cls(state, inventory, nodes, obs.map, legal)
-
-
-def project_map_tokens(obs: Obs):
-    """Read dynamic map data once, without rebuilding permanent edges on a cache hit."""
-    if obs.decision != DecisionKind.MAP and not obs.ancient_relic_offer:
-        raise ValueError("Map 观测需要地图决策或先古遗物选择")
-    frame = _Frame(obs)
-    g = frame.global_row.values
-    boots = obs.map_free_travel_uses if obs.map_paths is None else obs.map_paths.free_travel_uses
-    numbers = (obs.hp, obs.max_hp, obs.gold, g[2], obs.floor, g[11], boots,
-               *_player_state_features(obs), int(obs.ancient_relic_offer), obs.act)
-    state = frame.global_row.token("state", numbers)
-    inventory = (*_campaign(frame, obs), *_inventory(frame))
-    nodes = []
-    node_ids = {}
-    offsets = {}
-    selectable = []
-    current = None
-    for row in frame.rows:
-        if row.kind != TokenKind.MAP_NODE:
-            continue
-        f = row.values
-        node = _node_id((int(f[0]), int(f[1])))
-        node_ids[row.ref] = node
-        offsets[node] = 1 + len(inventory) + len(nodes)
-        if f[3]:
-            selectable.append(node)
-        if f[4]:
-            current = node
-        nodes.append(row.token("node", (f[0], f[2], f[3], f[4]), context=Context.MAP_GRAPH))
-        if row.aux:
-            nodes.append(row.attachment("quest", row.aux))
-        nodes.extend(child.token("quest") for child in frame.by_owner.get(row.ref, ()))
-    legal = (tuple(selectable) if obs.ancient_relic_offer else
-             tuple(node_ids[a.source] for a in frame.actions if a.kind == ActionKind.MAP_MOVE))
-    return state, inventory, tuple(nodes), legal, current, offsets

@@ -1,4 +1,4 @@
-"""单策略与三模型训练共用的 PPO 和 GAE 计算。"""
+"""单策略与双模型训练共用的 PPO 和 GAE 计算。"""
 from __future__ import annotations
 
 import numpy as np

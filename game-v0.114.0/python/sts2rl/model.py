@@ -22,7 +22,6 @@ from . import features as _features
 from sts2env.protocol import TokenKind, Zone
 
 from .features import N_POOLS
-from .path_features import add_candidate_paths, relative_position_weights
 
 
 @dataclass
@@ -99,7 +98,12 @@ class ModelConfig:
     # 打开后旧检查点照常载入、上线时输出不变。格式 28 及以前的帧这几列补 0
     obs_v29: bool = False
     fh_detach: bool = False     # 为真时读数头读 z 的 detach 副本（辅助损失不传回主干）
-    strategic_path_length: int = 32
+
+    @classmethod
+    def from_checkpoint(cls, settings: dict) -> ModelConfig:
+        settings = dict(settings)
+        settings.pop("strategic_path_length", None)
+        return cls(**settings)
 
 
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
@@ -317,7 +321,6 @@ class PolicyValueNet(nn.Module):
         if cfg.macro_attend:
             self.kind_x = nn.Embedding(4, d)
             nn.init.normal_(self.kind_x.weight, std=0.02)
-        self.register_buffer("path_positions", relative_position_weights(cfg.strategic_path_length, d), persistent=False)
         _features.ATTEND = cfg.macro_attend
         # fast=True 时使用打包变长注意力。
         # （所有样本的记录首尾相接，逐记录的层一次算完，注意力用嵌套张量的 SDPA，不分组、不填充），按下标取行改用 index_select
@@ -522,7 +525,6 @@ class PolicyValueNet(nn.Module):
         ci = b["cand_ints"]
         ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
         act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
-        act = add_candidate_paths(act, b.get("path_rows"), b.get("path_types"), self.id_emb, self.path_positions)
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])
         if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:
@@ -651,7 +653,6 @@ class PolicyValueNet(nn.Module):
         ci = b["cand_ints"]
         ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
         act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
-        act = add_candidate_paths(act, b.get("path_rows"), b.get("path_types"), self.id_emb, self.path_positions)
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])
         if self.cfg.obs_v26 and b["cand_feats"].shape[1] >= 14:

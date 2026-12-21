@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import ClassVar, Mapping, NewType
 
-from .protocol import ActionKind, MapPathData, Obs, TokenKind, Zone
+from .protocol import ActionKind, Obs, TokenKind, Zone
 
 ContentId = NewType("ContentId", int)
 InstanceId = NewType("InstanceId", int)
@@ -71,23 +71,6 @@ def _node_id(coord: tuple[int, int]) -> NodeId:
 
 
 @dataclass(frozen=True)
-class MapPathCandidate:
-    node_type_ids: tuple[ContentId, ...]
-    length: int
-    valid_mask: tuple[bool, ...]
-    next_node_id: NodeId
-    representative_node_ids: tuple[NodeId, ...]
-
-    @classmethod
-    def from_data(cls, paths: MapPathData, row: int) -> MapPathCandidate:
-        ids = tuple(ContentId(int(i)) for i in paths.node_type_ids[row])
-        ids += (ContentId(0),) * (paths.max_length - len(ids))
-        length = int(paths.lengths[row])
-        representative = tuple(NodeId(int(i)) for i in paths.representative_node_ids[row][:length])
-        return cls(ids, length, tuple(i < length for i in range(len(ids))), representative[0], representative)
-
-
-@dataclass(frozen=True)
 class ActionCandidate:
     action_index: int
     kind: ActionKind
@@ -98,7 +81,6 @@ class ActionCandidate:
     bundle_index: int | None = None
     cell: tuple[int, int] | None = None
     tool: int | None = None
-    path: MapPathCandidate | None = None
 
     @classmethod
     def from_obs(cls, obs: Obs, row: int) -> ActionCandidate:
@@ -108,13 +90,11 @@ class ActionCandidate:
         act, a, b, content, _ = (int(v) for v in obs.cand_ints[row])
         p0, p1, p2 = (int(v) for v in obs.cand_feats[row, :3])
         kind = ActionKind(act)
-        path = (MapPathCandidate.from_data(obs.map_paths, row)
-                if kind == ActionKind.MAP_MOVE and obs.map_paths is not None else None)
         return cls(row, kind, InstanceId(a) if a >= 0 else None, InstanceId(b) if b >= 0 else None, ContentId(content),
                    price=p0 if kind == ActionKind.BUY else None,
                    bundle_index=p0 if kind == ActionKind.PICK_BUNDLE else None,
                    cell=(p0, p1) if kind == ActionKind.MINIGAME_CELL else None,
-                   tool=p2 if kind == ActionKind.MINIGAME_CELL else None, path=path)
+                   tool=p2 if kind == ActionKind.MINIGAME_CELL else None)
 
 
 @dataclass(frozen=True)
@@ -290,14 +270,6 @@ class MapNode:
 
 
 @dataclass(frozen=True)
-class MapPathStats:
-    raw_count: int
-    compressed_count: int
-    max_length: int
-    elapsed_microseconds: int
-
-
-@dataclass(frozen=True)
 class MapObservation:
     act: int
     floor: int
@@ -305,7 +277,6 @@ class MapObservation:
     boss_ids: tuple[ContentId, ...]
     nodes: tuple[MapNode, ...]
     free_travel_uses: int = 0
-    path_stats: MapPathStats | None = None
     boss_node_id: NodeId | None = None
 
     def free_travel_successor_ids(self, node: MapNode) -> tuple[NodeId, ...]:
@@ -324,10 +295,7 @@ class MapObservation:
             children = tuple((int(f[i]), int(f[i + 1])) for i in range(6, 6 + 2 * int(f[5]), 2))
             nodes.append(MapNode(EntityObservation.from_obs(obs, row), (int(f[0]), int(f[1])),
                                  bool(f[2]), bool(f[3]), bool(f[4]), children))
-        paths = obs.map_paths
-        stats = None if paths is None else MapPathStats(paths.raw_count, len(paths.lengths),
-                                                        paths.max_length, paths.elapsed_microseconds)
         return cls(obs.act, obs.floor, ContentId(int(obs.tok_ints[0, 4])),
                    tuple(ContentId(i) for i in obs.bosses if i), tuple(nodes),
-                   obs.map_free_travel_uses if paths is None else paths.free_travel_uses, stats,
+                   obs.map_free_travel_uses,
                    NodeId(obs.map_boss_node_id) if obs.map_boss_node_id is not None else None)

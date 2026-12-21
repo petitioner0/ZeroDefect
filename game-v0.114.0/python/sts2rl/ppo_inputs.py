@@ -9,6 +9,7 @@ import torch
 
 from sts2env import Obs
 from .entity_models import CombatBatch, ResourceBatch, collate_entity_observations
+from .map_gnn import MapTokens
 from .policy_tokens import StateTokens
 
 
@@ -30,13 +31,14 @@ class PPOInputCache:
 
     Token/candidate references remain local to one frame. Sparse numeric columns
     store offsets into the concatenated unpadded tokens and are remapped when
-    gathered. Strategic paths are supplied separately by the PPO batch as usual.
+    gathered. Map topology and token destinations remain available for each epoch.
     """
 
     def __init__(self, observations: Sequence[Obs]):
         states, actions, biases, relations = [], [], [], []
         lengths, counts = [], []
         numbers = defaultdict(list)
+        maps = []
         offset = 0
         for start in range(0, len(observations), 256):
             batch = collate_entity_observations(observations[start:start + 256], device="cpu")
@@ -55,6 +57,7 @@ class PPOInputCache:
                 extra.reshape(-1, 2)[batch.tool_rows.numpy(), 1] = batch.tool_ids.numpy()
                 action = np.column_stack((action, extra[mask]))
                 biases.append(batch.initial_logit_features.numpy()[mask])
+                maps.extend(batch.maps.frames)
             actions.append(action)
             edges = state.relations.numpy().copy()
             edges[:, 0] += start
@@ -65,6 +68,7 @@ class PPOInputCache:
                 numbers[name].append((starts[frame] + local, values.numpy().copy()))
             offset += len(states[-1])
 
+        self.maps = tuple(maps)
         self.tokens = np.concatenate(states)
         self.actions = np.concatenate(actions)
         self.biases = np.concatenate(biases) if biases else None
@@ -116,10 +120,10 @@ class PPOInputCache:
         parts = floats.split([x.size for x in features.values()])
         data = {k: t.view(features[k].shape) for k, t in zip(features, parts, strict=True)}
         ids, kinds, contexts, valid = views[0].unbind()
-        empty = integers[:0]
         sparse = {k: (v, data[k]) for k, v in zip(names, views[3 + len(extra):], strict=True)}
-        state = StateTokens(ids, kinds, contexts, valid.bool(), views[1], sparse, empty, empty, 0)
+        state = StateTokens(ids, kinds, contexts, valid.bool(), views[1], sparse)
         kind, source, target, mask = views[2].unbind()
         if self.biases is None:
             return CombatBatch(state, kind, source, target, mask.bool())
-        return ResourceBatch(state, kind, source, target, mask.bool(), *views[3:7], data["bias"])
+        maps = MapTokens.pack((self.maps[i] for i in indices), width, device)
+        return ResourceBatch(state, kind, source, target, mask.bool(), *views[3:7], data["bias"], maps)

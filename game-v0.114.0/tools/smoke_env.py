@@ -110,7 +110,7 @@ def main() -> None:
         }
         env.snapshot()
         assert env.restore().actions == after.actions
-        assert after.map_paths is None and after.map.boss_node_id in {n.node_id for n in after.map.nodes}
+        assert after.map.boss_node_id in {n.node_id for n in after.map.nodes}
         route = next(action for action in reversed(after.actions) if action.kind == ActionKind.MAP_MOVE)
         node_id = next(node.node_id for node in after.map.nodes if node.entity.instance_id == route.source)
         by_index = env.step(route.action_index)
@@ -122,14 +122,6 @@ def main() -> None:
             np.testing.assert_array_equal(getattr(by_node, field), getattr(by_index, field))
         env.drop()
         print(f"run: {run.decision.name} ({run.num_actions} actions) -> {after.decision.name}")
-
-        env.reset_run("DEFECT", 0, "ZDSMOKE", map_path_max_length=1)
-        try:
-            env.step(0)
-        except EngineError as error:
-            assert "map_path_max_length=1" in str(error)
-        else:
-            raise AssertionError("预期超长路径报错")
 
         combat = env.reset_combat({"character": "DEFECT", "seed": "ZDSMOKE", "encounter": "weak"})
         check_obs(combat, len(vocab))

@@ -12,8 +12,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from sts2env import VecEnv
-from sts2rl.entity_models import CombatModel, EntityModelConfig, ResourceModel
-from sts2rl.map_policy import MapPolicyConfig, MapPolicyModel
+from sts2rl.entity_models import CombatModel, CombatModelConfig, ResourceModel, ResourceModelConfig
 from sts2rl.routed_rollout import PolicyVersions, RolloutOptions, RolloutPolicies, RoutedRolloutCollector, policy_sampling_seeds
 
 
@@ -39,12 +38,10 @@ def main() -> None:
     with TemporaryFile() as diagnostics:
         with VecEnv(args.envs, log=diagnostics, compact=True) as env:
             vocab = env.envs[0].entity_vocabulary()
-            entity = EntityModelConfig(len(vocab), 16, 1, 4, 32, True, 0., 16, 16, 32)
-            mapping = MapPolicyConfig(state_hidden_size=16, state_layers=1, state_ffn_dimension=32,
-                                      path_hidden_size=16, path_layers=1, path_ffn_dimension=32,
-                                      gnn_hidden_size=8, search_budget=8, search_batch_size=4)
-            policies = RolloutPolicies(CombatModel(entity), ResourceModel(entity), MapPolicyModel(vocab, mapping),
-                                       PolicyVersions(0, 0, 0), device=args.device)
+            entity = (len(vocab), 16, 1, 4, 32, True, 0., 16, 16)
+            policies = RolloutPolicies(CombatModel(CombatModelConfig(*entity)),
+                                       ResourceModel(ResourceModelConfig(*entity, gnn_hidden_size=8)),
+                                       PolicyVersions(0, 0), device=args.device)
             for wait in args.wait_ms:
                 collector = RoutedRolloutCollector(env, RolloutOptions(wait, args.batch_size, args.bf16))
                 rollout = collector.collect(requests, policies, policy_seeds=policy_seeds)

@@ -5,13 +5,16 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import groupby
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn.functional import silu
 
-from sts2env import ContentId, EntityVocabulary, MapObservation, NodeId
+from sts2env import ContentId, MapObservation, NodeId, Obs, TokenKind
+from sts2env.observation import _node_id
 
 
 @dataclass(frozen=True)
@@ -35,7 +38,6 @@ class MapTopology:
     """Static graph in reverse layer order. Node IDs address rows and edges."""
 
     nodes: tuple[TopologyNode, ...]
-    _rows: dict[NodeId, int] = field(init=False, repr=False, compare=False)
     _layers: tuple[_ReverseLayer, ...] = field(init=False, repr=False, compare=False)
     _hash: int = field(init=False, repr=False, compare=False)
 
@@ -43,6 +45,15 @@ class MapTopology:
     def from_map(cls, observation: MapObservation) -> MapTopology:
         return cls(tuple(TopologyNode(node.node_id, node.node_type_id, node.layer, node.successor_ids)
                          for node in observation.nodes))
+
+    @classmethod
+    def from_frame(cls, obs: Obs) -> MapTopology | None:
+        rows = np.flatnonzero(obs.tok_ints[:, 0] == TokenKind.MAP_NODE)
+        if not rows.size:
+            return None
+        fields = obs.tok_feats[rows]
+        static = np.column_stack((obs.tok_ints[rows, 1], fields[:, :2], fields[:, 5:])).astype(np.int32)
+        return _topology(static.shape[1], static.tobytes())
 
     def __post_init__(self) -> None:
         if not self.nodes:
@@ -74,59 +85,61 @@ class MapTopology:
             start = end
 
         object.__setattr__(self, "nodes", nodes)
-        object.__setattr__(self, "_rows", rows)
         object.__setattr__(self, "_layers", tuple(reverse_layers))
         object.__setattr__(self, "_hash", hash(nodes))
 
     def __hash__(self) -> int:
         return self._hash
 
-    def rows_for(self, node_ids: Iterable[NodeId]) -> tuple[int, ...]:
-        return tuple(self._rows[node_id] for node_id in node_ids)
+
+@lru_cache(maxsize=512)
+def _topology(width: int, static: bytes) -> MapTopology:
+    rows = np.frombuffer(static, dtype=np.int32).reshape(-1, width)
+    return MapTopology(tuple(
+        TopologyNode(_node_id((layer, column)), ContentId(content), layer,
+                     tuple(_node_id((edges[i], edges[i + 1])) for i in range(0, 2 * count, 2)))
+        for content, layer, column, count, *edges in rows.tolist()
+    ))
 
 
 @dataclass(frozen=True)
-class TopologyEmbeddings:
-    topology: MapTopology
-    values: Tensor  # [nodes, hidden_size], aligned with topology.nodes
+class MapTokens:
+    frames: tuple[tuple[MapTopology | None, tuple[int, ...]], ...]
+    graphs: tuple[MapTopology, ...]
+    token_rows: Tensor
+    node_rows: Tensor
 
-    def __getitem__(self, node_id: NodeId) -> Tensor:
-        return self.values[self.topology._rows[node_id]]
-
-    def for_next_nodes(self, next_node_ids: Iterable[NodeId]) -> Tensor:
-        """One row per candidate, addressed by its immediate destination."""
-        rows = self.topology.rows_for(next_node_ids)
-        return self.values.index_select(0, self.values.new_tensor(rows, dtype=torch.long))
+    @classmethod
+    def pack(cls, frames: Iterable[tuple[MapTopology | None, tuple[int, ...]]],
+             width: int, device: torch.device | str | None) -> MapTokens:
+        frames = tuple(frames)
+        offsets = {}
+        token_rows, node_rows = [], []
+        size = 0
+        for frame, (topology, rows) in enumerate(frames):
+            if topology is None:
+                continue
+            if topology not in offsets:
+                offsets[topology] = size
+                size += len(topology.nodes)
+            token_rows.extend(frame * width + row for row in rows)
+            node_rows.extend(range(offsets[topology], offsets[topology] + len(rows)))
+        indices = torch.tensor([token_rows, node_rows], dtype=torch.long, device=device)
+        return cls(frames, tuple(offsets), *indices.unbind())
 
 
 class ReverseDAGGNN(nn.Module):
-    def __init__(self, node_type_ids: Iterable[ContentId], hidden_size: int = 64, *,
-                 content_embedding: nn.Embedding | None = None) -> None:
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
         super().__init__()
-        types = sorted(set(node_type_ids))
-        if not types or hidden_size < 1:
+        if vocab_size < 1 or hidden_size < 1:
             raise ValueError("地图 GNN 需要节点类型词表和正数 hidden_size")
         self.hidden_size = hidden_size
-        self._type_rows = ({node_type: row for row, node_type in enumerate(types)} if content_embedding is None
-                           else {node_type: node_type for node_type in types})
-        self.node_type_embedding = (nn.Embedding(len(types), hidden_size)
-                                    if content_embedding is None else content_embedding)
-        self.type_projection = (nn.Identity() if content_embedding is None else
-                                nn.Linear(content_embedding.embedding_dim, hidden_size))
+        self.node_type_embedding = nn.Embedding(vocab_size, hidden_size)
         self.geometry = nn.Linear(3, hidden_size, bias=False)
         self.update = nn.Linear(2 * hidden_size, hidden_size)
 
-    @classmethod
-    def from_vocabulary(cls, vocabulary: EntityVocabulary, hidden_size: int = 64, *,
-                        content_embedding: nn.Embedding | None = None) -> ReverseDAGGNN:
-        return cls([ContentId(i) for i, key in enumerate(vocabulary.keys) if key.startswith("MAPNODE:")], hidden_size,
-                   content_embedding=content_embedding)
-
-    def forward(self, topology: MapTopology) -> TopologyEmbeddings:
-        return self.encode_many([topology])[topology]
-
-    def encode_many(self, graphs: Iterable[MapTopology]) -> dict[MapTopology, TopologyEmbeddings]:
-        """Combine disconnected maps into one reverse sweep, one update per layer."""
+    def forward(self, graphs: Iterable[MapTopology]) -> dict[MapTopology, Tensor]:
+        """Combine disconnected maps into one reverse sweep, returning canonical node rows."""
         graphs = tuple(dict.fromkeys(graphs))
         if not graphs:
             return {}
@@ -147,7 +160,7 @@ class ReverseDAGGNN(nn.Module):
                 offsets = rows[graph]
                 for i in range(level.start, level.end):
                     node = graph.nodes[i]
-                    types.append(self._type_rows[node.node_type_id])
+                    types.append(node.node_type_id)
                     geometry.append((layer / 16, (node.node_id & 0xffff) / 8, len(node.successor_ids)))
                     j = (i - level.start) * level.successor_width
                     edges.extend(offsets[r] for r in level.successor_rows[j:j + level.successor_width])
@@ -158,7 +171,7 @@ class ReverseDAGGNN(nn.Module):
         device = self.node_type_embedding.weight.device
         order = [r for graph in graphs for r in rows[graph][1:]]
         indices = torch.tensor(types + edges + order, dtype=torch.long, device=device)
-        own = self.type_projection(self.node_type_embedding(indices[:len(types)]))
+        own = self.node_type_embedding(indices[:len(types)])
         own = own + self.geometry(own.new_tensor(geometry))
         encoded = [own.new_zeros(1, self.hidden_size)]
         offset = len(types)
@@ -172,7 +185,7 @@ class ReverseDAGGNN(nn.Module):
                 pooled = torch.zeros_like(chunk)
             encoded.append(silu(self.update(torch.cat((chunk, pooled), dim=-1))))
         flat = torch.cat(encoded).index_select(0, indices[offset:])
-        return {g: TopologyEmbeddings(g, v) for g, v in zip(graphs, flat.split([len(g.nodes) for g in graphs]))}
+        return dict(zip(graphs, flat.split([len(g.nodes) for g in graphs]), strict=True))
 
 
 class RolloutTopologyCache:
@@ -184,22 +197,18 @@ class RolloutTopologyCache:
         self.encoder = encoder
         self.max_maps = max_maps
         self._stamp: tuple | None = None
-        self._maps: OrderedDict[MapTopology, TopologyEmbeddings] = OrderedDict()
+        self._maps: OrderedDict[MapTopology, Tensor] = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     @torch.no_grad()
-    def get(self, topology: MapTopology, *, parameter_version: int) -> TopologyEmbeddings:
-        return self.get_many([topology], parameter_version=parameter_version)[topology]
-
-    @torch.no_grad()
-    def get_many(self, graphs: Iterable[MapTopology], *, parameter_version: int) -> dict[MapTopology, TopologyEmbeddings]:
+    def get_many(self, graphs: Iterable[MapTopology]) -> dict[MapTopology, Tensor]:
         # In-place optimizer steps and weight loads advance the tensor version counters.
         params = tuple((id(p), None if p.is_inference() else p._version, p.device, p.dtype)
                        for p in self.encoder.parameters())
         device_type = self.encoder.node_type_embedding.weight.device.type
         autocast = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else None
-        stamp = (parameter_version, params, autocast)
+        stamp = (params, autocast)
         if stamp != self._stamp:
             self._maps.clear()
             self._stamp = stamp
@@ -214,9 +223,9 @@ class RolloutTopologyCache:
             else:
                 missing.append(graph)
         self.misses += len(missing)
-        for graph, embedding in self.encoder.encode_many(missing).items():
+        for graph, embedding in self.encoder(missing).items():
             # Cache single-map storage, not a view retaining an entire inference batch.
-            result[graph] = self._maps[graph] = TopologyEmbeddings(graph, embedding.values.clone())
+            result[graph] = self._maps[graph] = embedding.clone()
             if len(self._maps) > self.max_maps:
                 self._maps.popitem(last=False)
         return result

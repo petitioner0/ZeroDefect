@@ -16,17 +16,17 @@ from torch.distributions import Categorical
 from sts2env import ActionKind, DecisionKind, Obs
 
 from .combat_arrays import COMBAT_FIELDS, pack_combat_frames
+from .map_gnn import MapTokens, ReverseDAGGNN, RolloutTopologyCache
 from .policy_observation import CARD_REWARD_SKIP_ID, SHOP_CARD_REMOVAL_ID, CombatObservation, ResourceObservation
-from .policy_tokens import EntityEncoderConfig, StateTokens, StrategicPath, TokenEncoder, pack_states
+from .policy_tokens import EntityEncoderConfig, StateTokens, TokenEncoder, pack_states
 
 
 RESOURCE_FIELDS = dict(
-    state=10, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
-    relic=3, counter=1, relic_hp=2, potion=0, selection=4, hint=0, path=0,
+    state=11, act=0, boss=0, card=1, growth=1, enchantment=2, affliction=1, customization=2, rider=0,
+    relic=3, counter=1, relic_hp=2, potion=0, selection=4, hint=0, node=5, quest=0,
     reward_group=0, gold_reward=1, bundle=0, price=1, event_option=2, event_parameter=1,
     option=0, board=3, cell=2,
 )
-_LEGACY_RESOURCE_STATE_WIDTH = 6
 _LEGACY_COMBAT_STATE_WIDTH = 3
 
 
@@ -34,8 +34,6 @@ _LEGACY_COMBAT_STATE_WIDTH = 3
 class EntityModelConfig(EntityEncoderConfig):
     policy_hidden_size: int
     critic_hidden_size: int
-    strategic_path_length: int
-    strategic_path_conditioning: bool = True
 
 
 @dataclass(frozen=True)
@@ -45,7 +43,7 @@ class CombatModelConfig(EntityModelConfig):
 
 @dataclass(frozen=True)
 class ResourceModelConfig(EntityModelConfig):
-    extended_observation: bool = True
+    gnn_hidden_size: int = 128
 
 
 @dataclass(frozen=True)
@@ -69,6 +67,7 @@ class ResourceBatch(EntityBatch):
     tool_rows: Tensor
     tool_ids: Tensor
     initial_logit_features: Tensor
+    maps: MapTokens
 
 
 @dataclass(frozen=True)
@@ -109,7 +108,7 @@ def collate_combat_observations(
         state = obs.state
         if len(state.numbers) == _LEGACY_COMBAT_STATE_WIDTH:
             state = replace(state, numbers=(*state.numbers, 0.0, 0.0, 0.0, 0.0))
-        rows.append((state, *obs.resources, *obs.battle, *obs.selection, *obs.strategic_path))
+        rows.append((state, *obs.resources, *obs.battle, *obs.selection))
     state, refs = pack_states(rows, COMBAT_FIELDS, device)
     return CombatBatch(state, *_pack_candidates(observations, refs, device))
 
@@ -117,7 +116,7 @@ def collate_combat_observations(
 def collate_resource_observations(
     observations: Sequence[ResourceObservation], *, device: torch.device | str | None = None,
 ) -> ResourceBatch:
-    rows = [(obs.state, *obs.inventory, *obs.page, *obs.strategic_path) for obs in observations]
+    rows = [(obs.state, *obs.inventory, *obs.page) for obs in observations]
     state, refs = pack_states(rows, RESOURCE_FIELDS, device)
     width = max(len(obs.actions) for obs in observations)
     # Assemble dense action columns on the host. Avoid small tensor writes per
@@ -156,58 +155,58 @@ def collate_resource_observations(
     buffer = torch.cat((dense, sparse)).to(device=device)
     action, source, target, mask = buffer[:dense.numel()].view(len(rows), width, 4).unbind(-1)
     parameters = buffer[dense.numel():].split([len(alt_rows), len(alt_ids), len(tool_rows), len(tool_ids)])
+    maps = MapTokens.pack(((obs.topology, tuple(refs[i][ref] for ref in obs.node_refs))
+                           for i, obs in enumerate(observations)), state.valid.shape[1], device)
     return ResourceBatch(state, action, source, target, mask.bool(), *parameters,
-                         torch.tensor(features, dtype=torch.float32, device=device))
+                         torch.tensor(features, dtype=torch.float32, device=device), maps)
 
 
 def collate_entity_observations(
     observations: Sequence[Obs], *, device: torch.device | str | None = None,
-    paths: Sequence[tuple[int, ...]] | None = None,
 ) -> CombatBatch | ResourceBatch:
-    """Project one role's public frames, including the exact path seen at each decision."""
+    """Project one role's public frames."""
     if not observations:
         raise ValueError("至少需要一个观测")
     frame = observations[0]
-    paths = ((),) * len(observations) if paths is None else paths
     if frame.decision == DecisionKind.COMBAT or (frame.decision == DecisionKind.CARD_SELECT and frame.in_combat):
         if all(obs.format_version == 32 for obs in observations):
-            return CombatBatch(*pack_combat_frames(observations, paths, device))
-        return collate_combat_observations(
-            [CombatObservation.from_frame(obs, path) for obs, path in zip(observations, paths, strict=True)], device=device)
-    return collate_resource_observations(
-        [ResourceObservation.from_frame(obs, path) for obs, path in zip(observations, paths, strict=True)], device=device)
-
+            return CombatBatch(*pack_combat_frames(observations, device))
+        return collate_combat_observations([CombatObservation.from_frame(obs) for obs in observations], device=device)
+    return collate_resource_observations([ResourceObservation.from_frame(obs) for obs in observations], device=device)
 
 class CombatEncoder(TokenEncoder):
     def __init__(self, cfg: EntityModelConfig) -> None:
         extended = isinstance(cfg, CombatModelConfig) and cfg.extended_observation
         fields = COMBAT_FIELDS if extended else COMBAT_FIELDS | {"state": _LEGACY_COMBAT_STATE_WIDTH}
-        super().__init__(cfg, fields, path_length=cfg.strategic_path_length, combat_cards=True)
+        super().__init__(cfg, fields, combat_cards=True)
         self.extended_observation = extended
         if extended:
             self.raw_state[_LEGACY_COMBAT_STATE_WIDTH] = True
 
-    def forward(self, batch: StateTokens, path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
+    def forward(self, batch: StateTokens) -> tuple[Tensor, Tensor]:
         if not self.extended_observation:
             rows, numbers = batch.numbers["state"]
             batch = replace(batch, numbers=batch.numbers | {"state": (rows, numbers[:, :_LEGACY_COMBAT_STATE_WIDTH])})
-        return super().forward(batch, path)
+        return super().forward(batch)
 
 
 class ResourceEncoder(TokenEncoder):
-    def __init__(self, cfg: EntityModelConfig) -> None:
-        extended = isinstance(cfg, ResourceModelConfig) and cfg.extended_observation
-        fields = RESOURCE_FIELDS if extended else RESOURCE_FIELDS | {"state": _LEGACY_RESOURCE_STATE_WIDTH}
-        super().__init__(cfg, fields, path_length=cfg.strategic_path_length)
-        self.extended_observation = extended
-        if extended:
-            self.raw_state[_LEGACY_RESOURCE_STATE_WIDTH] = True
+    def __init__(self, cfg: ResourceModelConfig) -> None:
+        super().__init__(cfg, RESOURCE_FIELDS)
+        self.raw_state[6] = True
+        self.gnn = ReverseDAGGNN(cfg.vocab_size, cfg.gnn_hidden_size)
+        self.map_projection = nn.Linear(cfg.gnn_hidden_size, cfg.hidden_size)
+        self.topology_cache = RolloutTopologyCache(self.gnn)
 
-    def forward(self, batch: StateTokens, path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
-        if not self.extended_observation:
-            rows, numbers = batch.numbers["state"]
-            batch = replace(batch, numbers=batch.numbers | {"state": (rows, numbers[:, :_LEGACY_RESOURCE_STATE_WIDTH])})
-        return super().forward(batch, path)
+    def forward(self, batch: StateTokens, maps: MapTokens) -> tuple[Tensor, Tensor]:
+        if not maps.graphs:
+            return super().forward(batch)
+        if self.training or torch.is_grad_enabled():
+            encoded = self.gnn(maps.graphs)
+        else:
+            encoded = self.topology_cache.get_many(maps.graphs)
+        vectors = self.map_projection(torch.cat([encoded[graph] for graph in maps.graphs]))
+        return super().forward(batch, extra_rows=(maps.token_rows, vectors.index_select(0, maps.node_rows)))
 
 
 def _references(entities: Tensor, rows: Tensor) -> Tensor:
@@ -249,10 +248,13 @@ class _EntityPolicy(nn.Module):
     def _actions(self, batch: EntityBatch) -> Tensor:
         return self.action_embedding(batch.action_kind)
 
-    def score(self, batch: EntityBatch, strategic_path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
+    def _encode(self, batch: EntityBatch) -> tuple[Tensor, Tensor]:
+        return self.encoder(batch.state)
+
+    def score(self, batch: EntityBatch) -> tuple[Tensor, Tensor]:
         if not isinstance(batch, self.batch_type):
             raise TypeError(f"{type(self).__name__} 需要 {self.batch_type.__name__}")
-        entities, context = self.encoder(batch.state, strategic_path if self.config.strategic_path_conditioning else None)
+        entities, context = self._encode(batch)
         action = self._actions(batch)
         features = torch.cat((action, _references(entities, batch.source), _references(entities, batch.target),
                               context.unsqueeze(1).expand_as(action)), dim=-1)
@@ -260,9 +262,9 @@ class _EntityPolicy(nn.Module):
         value = self.critic_head(context).squeeze(-1)
         return logits, value
 
-    def forward(self, batch: EntityBatch, strategic_path: StrategicPath | None = None, *,
+    def forward(self, batch: EntityBatch, *,
                 action_index: Tensor | None = None) -> EntityModelOutput:
-        logits, value = self.score(batch, strategic_path)
+        logits, value = self.score(batch)
         if logits.shape[1] == 0:
             empty = batch.action_kind.new_full((len(value),), -1)
             return EntityModelOutput(logits, logits, empty,
@@ -298,26 +300,22 @@ class ResourceModel(_EntityPolicy):
     batch_type = ResourceBatch
 
     @classmethod
-    def _config_from_dict(cls, config: dict) -> EntityModelConfig:
-        if "extended_observation" in config:
-            return ResourceModelConfig(**config)
-        return EntityModelConfig(**config)
+    def _config_from_dict(cls, config: dict) -> ResourceModelConfig:
+        return ResourceModelConfig(**config)
 
-    def __init__(self, config: EntityModelConfig | None = None) -> None:
+    def __init__(self, config: ResourceModelConfig | None = None) -> None:
         super().__init__(config)
         self.tool_embedding = nn.Embedding(2, self.config.hidden_size)
-        self.initial_logit_weights = None
-        if isinstance(self.config, ResourceModelConfig) and self.config.extended_observation:
-            nn.init.zeros_(self.policy_head[-1].weight)
-            nn.init.zeros_(self.policy_head[-1].bias)
-            # The terms are learned by the same optimizer as the ordinary candidate logits.
-            self.initial_logit_weights = nn.Parameter(torch.tensor([log(3), 1.0]))
+        nn.init.zeros_(self.policy_head[-1].weight)
+        nn.init.zeros_(self.policy_head[-1].bias)
+        self.initial_logit_weights = nn.Parameter(torch.tensor([log(3), 1.0]))
 
-    def score(self, batch: ResourceBatch, strategic_path: StrategicPath | None = None) -> tuple[Tensor, Tensor]:
-        logits, value = super().score(batch, strategic_path)
-        if self.initial_logit_weights is not None:
-            logits = logits + (batch.initial_logit_features * self.initial_logit_weights).sum(dim=-1)
-        return logits, value
+    def _encode(self, batch: ResourceBatch) -> tuple[Tensor, Tensor]:
+        return self.encoder(batch.state, batch.maps)
+
+    def score(self, batch: ResourceBatch) -> tuple[Tensor, Tensor]:
+        logits, value = super().score(batch)
+        return logits + (batch.initial_logit_features * self.initial_logit_weights).sum(dim=-1), value
 
     def _actions(self, batch: ResourceBatch) -> Tensor:
         actions = super()._actions(batch)

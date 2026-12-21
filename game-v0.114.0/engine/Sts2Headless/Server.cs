@@ -10,7 +10,6 @@ namespace Sts2Headless;
 ///   {"op":"reset","mode":"combat","spec":{...CombatSpec...}}
 ///   {"op":"step","action":3}
 ///   {"op":"step_map_node","node_id":65538}  只执行当前地图决策的下一真实节点
-/// 整局 reset 带 "map_moves_only":true 时，地图决策只提供路线，药水仍可按房间规则使用。
 ///   {"op":"reseed","seed":7}  确定化：换掉以后要用的随机数、重洗抽牌堆（搜索用），返回当前决策的观测
 ///   {"op":"resolve","hp":40,"potions":["POTION.X"]}  在顶层出牌决策处按胜利流程结束战斗，并设置战后血量和消耗的药水。
 ///   {"op":"branch","salt":7}  局外分枝的公平重设（Branch.Apply，决策记录 258）：换掉玩家看不到的整个未来（卡牌奖励、商店、遭遇、事件、后几幕），
@@ -33,7 +32,7 @@ namespace Sts2Headless;
 /// route_summary、privileged、future_content 和 oracle 仅供显式请求的历史诊断格式使用。
 /// reset 带 "loop_cut":true 时开局面重复截断（RunSession.LoopCut：同一回合里同一局面第 4 次出现、敌人没有明显掉血时只给“结束回合”）。
 /// reset 带 "stall_turns":N 时开跨回合无进展判输（RunSession.StallTurns：连续 N 个玩家回合活着的敌人生命合计没有创新低、也没有敌人死亡，这场战斗判输；第二版见 RunSession.Stalled）。
-/// reset 默认输出公开观测格式 32。格式 31 可用 map_path_max_length 设置枚举路径长度上限。
+/// reset 默认输出公开观测格式 32。
 /// 显式指定 19–30 可输出历史帧。
 /// 无负面遗物（engine/catalog/no_downside_relics.txt）在奖励界面与宝箱里由引擎自动拿；reset 带 "auto_relics":false 时关闭（RewardsFlow.AutoRelics）。
 /// 整局 reset 带 "auto_gold":false 时，金币奖励不再自动领，作为奖励界面的“领奖励”候选交给策略（RewardsFlow.AutoGold，不带时照旧自动领）。
@@ -215,13 +214,9 @@ public static class Server
                         snapshots = mode != "combat" && req.TryGetProperty("snapshots", out var sn) && sn.GetBoolean();
                         inCombat = false;
                         Observation.FormatOverride = req.TryGetProperty("obs_format", out var ofm) ? ofm.GetInt32() : null;
-                        if (Observation.FormatOverride is int fmt && (fmt < Observation.LegacyFormatMin || fmt > Observation.FormatVersion))
+                        if (Observation.FormatOverride is int fmt && (fmt < Observation.LegacyFormatMin || fmt > Observation.FormatVersion || fmt == 31))
                             throw new ArgumentException($"不支持的观测格式 {fmt}");
                         bool legacy = !Observation.UsesPublicFormat;
-                        int mapPathMaxLength = req.TryGetProperty("map_path_max_length", out var mpl)
-                            ? mpl.GetInt32() : MapPaths.DefaultMaxLength;
-                        if (mapPathMaxLength < 1) throw new ArgumentException("map_path_max_length 必须大于 0");
-                        bool mapMovesOnly = req.TryGetProperty("map_moves_only", out var mmo) && mmo.GetBoolean();
                         Observation.RouteSummary = legacy && mode != "combat" && req.TryGetProperty("route_summary", out var rsum) && rsum.GetBoolean();
                         RewardsFlow.AutoGold = !(req.TryGetProperty("auto_gold", out var ag) && ag.ValueKind == JsonValueKind.False);
                         Observation.Privileged = legacy && req.TryGetProperty("privileged", out var pv) && pv.ValueKind == JsonValueKind.True;
@@ -253,8 +248,6 @@ public static class Server
                             : actStart != null
                                 ? RunSession.StartFromAct(req.GetProperty("character").GetString()!, req.GetProperty("ascension").GetInt32(), req.GetProperty("seed").GetString()!, actStart)
                                 : RunSession.Start(req.GetProperty("character").GetString()!, req.GetProperty("ascension").GetInt32(), req.GetProperty("seed").GetString()!);
-                        run.MapPathMaxLength = mapPathMaxLength;
-                        run.MapMovesOnly = mapMovesOnly;
                         Time("reset", sw);
                         Tail(req, run, record: false);
                         Time("replay", sw);
@@ -278,7 +271,7 @@ public static class Server
                             if (decision.Kind != DecisionKind.Map) throw new InvalidOperationException("当前不是地图决策");
                             int nodeId = req.GetProperty("node_id").GetInt32();
                             a = decision.Choices.FindIndex(choice => choice.Kind == ActionKind.MapMove &&
-                                choice.A is MapPoint point && MapPaths.NodeId(point) == nodeId);
+                                choice.A is MapPoint point && MapTopology.NodeId(point) == nodeId);
                             if (a < 0) throw new ArgumentException($"当前地图无法进入节点 {nodeId}");
                         }
                         else a = req.GetProperty("action").GetInt32();

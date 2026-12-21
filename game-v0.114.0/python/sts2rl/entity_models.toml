@@ -8,8 +8,14 @@ pre_layer_norm = true
 dropout = 0.0
 policy_hidden_size = 256
 critic_hidden_size = 256
-strategic_path_length = 32
 
 [combat]
+extended_observation = true
 
 [resource]
+hidden_size = 384
+attention_heads = 8
+ffn_dimension = 1536
+gnn_hidden_size = 128
+policy_hidden_size = 384
+critic_hidden_size = 384

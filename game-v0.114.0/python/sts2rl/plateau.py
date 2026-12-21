@@ -67,8 +67,6 @@ class PlateauSchedule:
 
     def set_manual_rate(self, trainer: RoutedPPOTrainer, role: ModelRole, rate: float) -> None:
         trainer.set_learning_rate(role, rate)
-        if role == ModelRole.MAP:
-            return
         state = self.states[role]
         state.best, state.bad_rounds = None, 0
 

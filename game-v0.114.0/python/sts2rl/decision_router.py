@@ -9,13 +9,12 @@ from sts2env import ActionKind, DecisionKind, Obs
 class ModelRole(StrEnum):
     COMBAT = "combat"
     RESOURCE = "resource"
-    MAP = "map"
 
 
 _RESOURCE_DECISIONS = frozenset({
     DecisionKind.CARD_REWARD, DecisionKind.BUNDLE, DecisionKind.REWARDS,
     DecisionKind.EVENT, DecisionKind.REST_SITE, DecisionKind.SHOP,
-    DecisionKind.TREASURE, DecisionKind.MINIGAME,
+    DecisionKind.TREASURE, DecisionKind.MINIGAME, DecisionKind.MAP,
 })
 
 
@@ -29,11 +28,7 @@ def route_decision(obs: Obs) -> ModelRole | None:
         raise ValueError(f"{kind.name} 缺少合法动作")
 
     map_rows = obs.cand_ints[:, 0] == ActionKind.MAP_MOVE
-    if kind == DecisionKind.MAP:
-        if not np.all(map_rows):
-            raise ValueError("地图策略需要 map_moves_only")
-        return ModelRole.MAP
-    if np.any(map_rows):
+    if kind != DecisionKind.MAP and np.any(map_rows):
         raise ValueError(f"{kind.name} 包含地图移动候选")
 
     if kind == DecisionKind.COMBAT or (kind == DecisionKind.CARD_SELECT and obs.in_combat):

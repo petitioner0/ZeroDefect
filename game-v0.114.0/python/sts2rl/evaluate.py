@@ -75,7 +75,7 @@ def main(argv=None):
     net = None
     if not a.random:
         blob = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
-        mc = ModelConfig(**blob["config"]["model"])
+        mc = ModelConfig.from_checkpoint(blob["config"]["model"])
         net = PolicyValueNet(mc); load_state(net, blob["state"], blob.get("content_names")); net.eval()
     print(json.dumps(evaluate(net, a.n, a.progress, a.envs, greedy=not a.sample), ensure_ascii=False, indent=1))
 

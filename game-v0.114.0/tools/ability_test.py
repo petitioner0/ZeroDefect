@@ -35,7 +35,7 @@ def load_net(path: str):
     检查点之后才追加的词表 ID 的嵌入行清零（旧版就有、当时记 <unk> 的取 <unk> 那一行）。原来这里不清零，
     拿旧版本练的检查点在新版本上评测时，新卡牌、遗物的嵌入是建网时的随机值（2026-11-17，猎人第 26,428 版在 v0.113.1 上评测时发现）。"""
     blob = torch.load(path, map_location="cpu", weights_only=False)
-    net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval()
+    net = PolicyValueNet(ModelConfig.from_checkpoint(blob["config"]["model"])).eval()
     load_state(net, blob["state"], blob.get("content_names"))
     old_n, vocab_n = blob.get("vocab_n") or VOCAB_N_LEGACY, Catalog().vocab_size
     if old_n < vocab_n:

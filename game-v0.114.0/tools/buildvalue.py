@@ -291,7 +291,7 @@ def check(a) -> None:
     from sts2rl.model import ModelConfig, PolicyValueNet, load_state
     from sts2rl.replay import describe
     blob = torch.load(a.ckpt, map_location="cpu", weights_only=False)
-    net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval().to(a.device)
+    net = PolicyValueNet(ModelConfig.from_checkpoint(blob["config"]["model"])).eval().to(a.device)
     load_state(net, blob["state"])
     est = Estimator(a.model)
     env = VecEnv(a.games)

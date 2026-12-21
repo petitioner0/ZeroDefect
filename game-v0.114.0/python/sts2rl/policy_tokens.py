@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
-from .policy_observation import CONTEXT_COUNT, Context, Entity
+from .policy_observation import CONTEXT_COUNT, Entity
 
 
 @dataclass(frozen=True)
@@ -23,12 +23,6 @@ class EntityEncoderConfig:
 
 
 @dataclass(frozen=True)
-class StrategicPath:
-    node_type_ids: Tensor
-    valid_mask: Tensor
-
-
-@dataclass(frozen=True)
 class StateTokens:
     content_ids: Tensor
     type_ids: Tensor
@@ -36,9 +30,6 @@ class StateTokens:
     valid: Tensor
     relations: Tensor  # [edges, 3]: batch row, child, owner
     numbers: dict[str, tuple[Tensor, Tensor]]  # flat token offsets and exact numeric columns
-    position_rows: Tensor
-    distances: Tensor
-    path_length: int
 
 
 def pack_states(
@@ -48,7 +39,7 @@ def pack_states(
         raise ValueError("至少需要一个观测")
     width = max(map(len, rows))
     types = {name: i for i, name in enumerate(fields, 1)}
-    ids, kinds, contexts, valid, relations, paths, distances, refs = [], [], [], [], [], [], [], []
+    ids, kinds, contexts, valid, relations, refs = [], [], [], [], [], []
     values = defaultdict(list)
     offsets = defaultdict(list)
     for b, row in enumerate(rows):
@@ -67,16 +58,12 @@ def pack_states(
             if n_columns:
                 offsets[token.kind].append(b * width + i)
                 values[token.kind].append(token.numbers)
-            if token.distance is not None:
-                paths.append(b * width + i)
-                distances.append(token.distance)
-
     # Keep only two host-to-device copies regardless of the number of token kinds.
-    # Numeric and positional indices are relative to this batch's padded width.
+    # Numeric indices are relative to this batch's padded width.
     shape = (len(rows), width)
     dense = torch.tensor([ids, kinds, contexts, valid], dtype=torch.long)
     edge = torch.tensor(relations, dtype=torch.long).reshape(-1, 3)
-    sparse = [torch.tensor(x, dtype=torch.long) for x in (paths, distances, *offsets.values())]
+    sparse = [torch.tensor(x, dtype=torch.long) for x in offsets.values()]
     parts = [dense, edge, *sparse]
     integers = torch.cat([t.flatten() for t in parts]).to(device=device)
     chunks = integers.split([t.numel() for t in parts])
@@ -85,16 +72,15 @@ def pack_states(
     floats = torch.tensor([x for group in values.values() for row in group for x in row],
                           dtype=torch.float32, device=device)
     numbers = {name: (idx, data.view(-1, fields[name]))
-               for name, idx, data in zip(values, chunks[4:], floats.split(sizes), strict=True)}
-    return StateTokens(content, types, context, mask.bool(), chunks[1].view(-1, 3), numbers,
-                       chunks[2], chunks[3], max(distances, default=-1) + 1), refs
+               for name, idx, data in zip(values, chunks[2:], floats.split(sizes), strict=True)}
+    return StateTokens(content, types, context, mask.bool(), chunks[1].view(-1, 3), numbers), refs
 
 
 # These columns are flags or exact public coordinates, not scalar magnitudes.
 _UNSCALED = {
     "creature": (2, 4, 5, 6), "orb": (0,), "known_draw": (0,), "card_combat": (1, 3, 5, 6, 7, 10),
     "enchantment": (1,), "relic": (0, 1, 2, 3), "selection": (3,), "event_option": (0, 1),
-    "cell": (0, 1), "node": (0, 1, 2, 3),
+    "cell": (0, 1), "node": (0, 1, 2, 3, 4),
 }
 
 
@@ -116,7 +102,7 @@ class TokenEncoder(nn.Module):
     """Transformer block shared as code. Each instance owns a role's embeddings."""
 
     def __init__(self, config: EntityEncoderConfig, fields: Mapping[str, int], *,
-                 path_length: int = 0, combat_cards: bool = False) -> None:
+                 combat_cards: bool = False) -> None:
         super().__init__()
         d = config.hidden_size
         self.heads = config.attention_heads
@@ -132,7 +118,6 @@ class TokenEncoder(nn.Module):
                 self.register_buffer(f"raw_{name}", torch.tensor([i in _UNSCALED.get(key, ()) for i in range(width)]),
                                      persistent=False)
         self.owner_bias = nn.Parameter(torch.ones(2))
-        self.path_positions = nn.Embedding(path_length, d) if path_length else None
         self.layers = nn.ModuleList(
             _EntityAttention(d, config.attention_heads, config.ffn_dimension, config.dropout,
                              activation="gelu", batch_first=True, norm_first=config.pre_layer_norm)
@@ -140,14 +125,7 @@ class TokenEncoder(nn.Module):
         )
         self.norm = nn.LayerNorm(d)
 
-    def _path_vectors(self, content: Tensor, distances: Tensor) -> Tensor:
-        if self.path_positions is None:
-            raise ValueError("当前 Encoder 没有战略路径输入")
-        ctx = torch.where(distances == 0, Context.CURRENT_PATH, Context.FUTURE_PATH)
-        kind = self.type_embedding.weight[self.types["path"]]
-        return self.content_embedding(content) + kind + self.context_embedding(ctx) + self.path_positions(distances)
-
-    def forward(self, batch: StateTokens, path: StrategicPath | None = None, *,
+    def forward(self, batch: StateTokens, *,
                 extra_rows: tuple[Tensor, Tensor] | None = None) -> tuple[Tensor, Tensor]:
         tokens = (self.content_embedding(batch.content_ids) + self.type_embedding(batch.type_ids)
                   + self.context_embedding(batch.context_ids))
@@ -159,21 +137,8 @@ class TokenEncoder(nn.Module):
         if extra_rows is not None:
             indices, vectors = extra_rows
             updates.index_add_(0, indices, vectors.to(tokens.dtype))
-        if batch.path_length:
-            if batch.path_length > self.path_positions.num_embeddings:
-                raise ValueError(f"完整路径超出战略路径上限 {self.path_positions.num_embeddings}")
-            updates.index_add_(0, batch.position_rows, self.path_positions(batch.distances))
         tokens = tokens + updates.reshape_as(tokens)
         valid = batch.valid
-
-        # Replay supplies the sampled path separately from the engine frame.
-        if path is not None and path.node_type_ids.shape[1]:
-            ids, mask = path.node_type_ids, path.valid_mask
-            if ids.shape != mask.shape or ids.shape[0] != size or ids.shape[1] > self.path_positions.num_embeddings:
-                raise ValueError("战略路径张量形状超出模型配置")
-            distance = torch.arange(ids.shape[1], device=ids.device)[None, :].expand_as(ids)
-            tokens = torch.cat((tokens, self._path_vectors(ids.masked_fill(~mask, 0), distance)), dim=1)
-            valid = torch.cat((valid, mask), dim=1)
 
         if batch.relations.numel():
             b, child, owner = batch.relations.unbind(1)

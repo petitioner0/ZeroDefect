@@ -28,9 +28,8 @@ namespace Sts2Headless;
 
 public sealed partial class Observation
 {
-    public const int FirstPublicFormat = 30, MapPathFormat = 31, FormatVersion = 32;
+    public const int FirstPublicFormat = 30, FormatVersion = 32;
     public static bool UsesPublicFormat => (FormatOverride ?? FormatVersion) >= FirstPublicFormat;
-    public static bool UsesMapPaths => (FormatOverride ?? FormatVersion) == MapPathFormat;
     static bool UsesPolicyFields => (FormatOverride ?? FormatVersion) >= FormatVersion;
     bool _public;
 
@@ -45,7 +44,8 @@ public sealed partial class Observation
         var player = state.Players[0];
         var combat = CombatManager.Instance.IsInProgress ? player.PlayerCombatState : null;
         var bossHealth = run.ObserveAct2BossHealth(state, d.Kind, combat != null);
-        EncodeResources(state, player, combat, bossHealth);
+        int freeUses = UsesPolicyFields && !run.CombatOnly && state.Map != null ? MapTopology.FreeTravelUses(state) : 0;
+        EncodeResources(state, player, combat, bossHealth, freeUses);
         if (combat != null) EncodeCombat(player, combat);
         else EncodeCreature(player.Creature, player);
 
@@ -54,11 +54,10 @@ public sealed partial class Observation
             && d.Choices.Any(c => c.Kind == ActionKind.EventOption && c.A is EventOption { IsProceed: false, Relic: not null });
         if (!run.CombatOnly && state.Map is { } map)
         {
-            EncodeMap(state, d, ancientRelicOffer);
+            EncodeMap(state, d, combat == null);
             if (UsesPolicyFields && (d.Kind == DecisionKind.Map || ancientRelicOffer))
             {
-                int bossNodeId = MapPaths.NodeId(map.SecondBossMapPoint ?? map.BossMapPoint);
-                int freeUses = MapPaths.FreeTravelUses(state);
+                int bossNodeId = MapTopology.NodeId(map.SecondBossMapPoint ?? map.BossMapPoint);
                 if (ancientRelicOffer)
                 {
                     Header[18] = 1;
@@ -92,7 +91,6 @@ public sealed partial class Observation
         }
 
         Header[0] = FormatOverride ?? FormatVersion; Header[1] = (int)d.Kind; Header[2] = NumTokens; Header[3] = NumCands;
-        _mapPlan = d.MapPlan;
         Header[4] = d.Kind == DecisionKind.GameOver ? 1 : 0; Header[5] = run.IsVictory ? 1 : 0;
         Header[6] = state.CurrentActIndex; Header[7] = state.TotalFloor;
         Header[8] = player.Creature.CurrentHp; Header[9] = player.Creature.MaxHp; Header[10] = player.Gold;
@@ -110,7 +108,7 @@ public sealed partial class Observation
         }
     }
 
-    void EncodeResources(RunState state, Player player, PlayerCombatState? combat, (int Remaining, int StartingMax)? bossHealth)
+    void EncodeResources(RunState state, Player player, PlayerCombatState? combat, (int Remaining, int StartingMax)? bossHealth, int freeUses)
     {
         Begin();
         _f[0] = state.CurrentActIndex; _f[1] = state.TotalFloor; _f[2] = state.AscensionLevel;
@@ -128,6 +126,7 @@ public sealed partial class Observation
             _f[17] = hp.Remaining;
             _f[18] = hp.StartingMax;
         }
+        _f[19] = freeUses;
         Emit(null, TokenKind.Global, Vocab.Id(player.Character), Zone.None, -1, Vocab.Id(state.Act));
         foreach (var card in player.Deck.Cards) EncodeCard(card, Zone.Deck);
         foreach (var relic in player.Relics) EncodeRelic(relic, Zone.Ally, 0);
@@ -308,19 +307,20 @@ public sealed partial class Observation
         return Emit(potion, TokenKind.Potion, Vocab.Id(potion), zone, -1, 0);
     }
 
-    void EncodeMap(RunState state, Decision d, bool ancientRelicOffer)
+    void EncodeMap(RunState state, Decision d, bool outsideCombat)
     {
         var map = state.Map;
         var visited = state.VisitedMapCoords.ToHashSet();
-        var selectable = (ancientRelicOffer
-            ? RunSessionMap.Travelable(state)
-            : d.Choices.Where(c => c.Kind == ActionKind.MapMove).Select(c => c.A).OfType<MapPoint>()).ToHashSet();
-        foreach (var point in MapPaths.Points(map))
+        var selectable = (d.Kind == DecisionKind.Map
+            ? d.Choices.Where(c => c.Kind == ActionKind.MapMove).Select(c => c.A).OfType<MapPoint>()
+            : outsideCombat && d.Kind is not (DecisionKind.GameOver or DecisionKind.Stuck)
+                ? RunSessionMap.Travelable(state) : []).ToHashSet();
+        foreach (var point in MapTopology.Points(map))
         {
             Begin();
             _f[0] = point.coord.row; _f[1] = point.coord.col; _f[2] = visited.Contains(point.coord) ? 1 : 0;
             _f[3] = selectable.Contains(point) ? 1 : 0; _f[4] = state.CurrentMapCoord == point.coord ? 1 : 0;
-            var children = (FormatOverride ?? FormatVersion) >= MapPathFormat ? MapPaths.Children(map, point) : point.Children;
+            var children = UsesPolicyFields ? MapTopology.Children(map, point) : point.Children;
             var ordered = children.OrderBy(p => p.coord.row).ThenBy(p => p.coord.col).ToArray();
             _f[5] = ordered.Length;
             int col = 6;

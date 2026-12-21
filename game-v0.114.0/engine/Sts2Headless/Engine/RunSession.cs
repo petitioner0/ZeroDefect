@@ -1027,29 +1027,18 @@ public sealed class RunSession : IDisposable
         return d;
     }
 
-    internal int MapPathMaxLength { get; set; } = MapPaths.DefaultMaxLength;
-    internal bool MapMovesOnly { get; set; }
-
     Decision MapDecision()
     {
         var s = State;
         var cur = s.CurrentMapPoint;
         var next = RunSessionMap.Travelable(s).OrderBy(p => p.coord.col).ToArray();
-        var plan = Observation.UsesMapPaths ? MapPaths.Plan(s, next, MapPathMaxLength) : null;
         var d = new Decision(DecisionKind.Map)
         {
             Context = $"第 {s.CurrentActIndex + 1} 幕 {(cur == null ? "起点" : $"({cur.coord.col},{cur.coord.row})")}",
-            MapPlan = plan,
         };
-        if (plan == null)
-            foreach (var point in next) AddMove(point);
-        else
-        {
-            var destinations = next.ToDictionary(MapPaths.NodeId);
-            foreach (var path in plan.Paths) AddMove(destinations[path.NextNodeId]);
-        }
-        if (d.Choices.Count == 0) return new Decision(DecisionKind.Stuck) { Context = $"地图上没有通往 Boss 的路线（房间 {s.CurrentRoom?.GetType().Name}）" };
-        if (!MapMovesOnly) AddPotionActions(d);
+        foreach (var point in next) AddMove(point);
+        if (d.Choices.Count == 0) return new Decision(DecisionKind.Stuck) { Context = $"地图上没有合法下一节点（房间 {s.CurrentRoom?.GetType().Name}）" };
+        AddPotionActions(d);
         return d;
 
         void AddMove(MapPoint dest)
@@ -1071,7 +1060,7 @@ public static class RunSessionMap
         var map = s.Map;
         if (s.VisitedMapCoords.Count == 0) return new[] { map.StartingMapPoint };
         MapCoord last = s.VisitedMapCoords[^1];
-        if (MapPaths.ForcedNext(map, last) is { } forced) return new[] { forced };
+        if (MapTopology.ForcedNext(map, last) is { } forced) return new[] { forced };
         var point = map.GetPoint(last);
         return point == null ? new[] { map.StartingMapPoint } : MapTravel.GetTravelablePointsFrom(s, point);
     }
